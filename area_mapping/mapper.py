@@ -128,7 +128,9 @@ class AreaMapper:
         return self._paint(self.areas[self._area_id], frame, region)
 
     def _paint(self, area, frame, region):
-        return area.paint(self._x + region.left, self._y + region.top, region.crop(frame))
+        x, y, view = self._x + region.left, self._y + region.top, region.crop(frame)
+        area.note_changes(x, y, view)
+        return area.paint(x, y, view)
 
     def _end_segment(self):
         if self._area_id is not None:

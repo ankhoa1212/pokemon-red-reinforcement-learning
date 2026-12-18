@@ -122,7 +122,14 @@ class GlobalAtlas:
                     area = AreaMap(global_id)
                     self.areas[global_id] = area
                 area.apply_patch(patch, dx, dy)
-                moved = Patch(global_id, patch.x + dx, patch.y + dy, patch.pixels.copy(), patch.known.copy())
+                moved = Patch(
+                    global_id,
+                    patch.x + dx,
+                    patch.y + dy,
+                    patch.pixels.copy(),
+                    patch.known.copy(),
+                    None if patch.volatile is None else patch.volatile.copy(),
+                )
                 applied.append(moved)
                 self._touch(touched, moved)
 
@@ -220,4 +227,4 @@ class GlobalAtlas:
         live_id, dx, dy = self.resolve(patch.area_id)
         if (live_id, dx, dy) == (patch.area_id, 0, 0):
             return patch
-        return Patch(live_id, patch.x + dx, patch.y + dy, patch.pixels, patch.known)
+        return Patch(live_id, patch.x + dx, patch.y + dy, patch.pixels, patch.known, patch.volatile)

@@ -33,6 +33,11 @@ MAX_LOCATE_MISMATCH = 0.15
 # re-entries peaked near 1% and look-alike rooms started above 6%.
 MAX_MISMATCH_BLOB_FRACTION = 0.03
 
+# A locate candidate also needs at least this fraction of the frame on
+# stable (known, non-volatile) map pixels, so a view that is mostly
+# animated water or wandering sprites is never matched on too little.
+MIN_MATCHABLE_FRACTION = 0.25
+
 # Two passing candidates at clearly different positions whose mismatch is
 # within this margin make the match ambiguous (repetitive terrain), and
 # the locate reports no match rather than guess.
@@ -52,7 +57,9 @@ VERIFY_TOLERANCE = 16
 class Patch:
     """
     A rectangle of one area's map: world position (x, y) of its top-left
-    corner, its pixels, and which of them are known.
+    corner, its pixels, which of them are known, and which known pixels
+    were seen to change (see AreaMap.note_changes). volatile may be None
+    when nothing in the rectangle is volatile.
     """
 
     area_id: int
@@ -60,6 +67,7 @@ class Patch:
     y: int
     pixels: np.ndarray
     known: np.ndarray
+    volatile: np.ndarray = None
 
 
 @dataclass(frozen=True)
@@ -106,12 +114,20 @@ def _largest_blob_fraction(mismatch):
 
 
 class AreaMap:
-    """One area's map: uint8 pixels plus a known mask, first write wins."""
+    """
+    One area's map: uint8 pixels plus a known mask, first write wins.
+
+    A volatile mask marks known pixels that were later seen with different
+    content at the same world position: animated tiles (water, flowers),
+    wandering sprites, and the player sprite left behind by first-write-wins.
+    Volatile pixels still count as territory but are ignored when matching.
+    """
 
     def __init__(self, area_id):
         self.area_id = area_id
         self.pixels = np.zeros((0, 0), dtype=np.uint8)
         self.known = np.zeros((0, 0), dtype=bool)
+        self.volatile = np.zeros((0, 0), dtype=bool)
         # Canvas index of world (0, 0).
         self.origin_x = 0
         self.origin_y = 0
@@ -136,6 +152,7 @@ class AreaMap:
         if h == 0:
             self.pixels = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
             self.known = np.zeros((y1 - y0, x1 - x0), dtype=bool)
+            self.volatile = np.zeros((y1 - y0, x1 - x0), dtype=bool)
             self.origin_x, self.origin_y = -x0, -y0
             return
         cx0, cy0 = x0 + self.origin_x, y0 + self.origin_y
@@ -153,6 +170,7 @@ class AreaMap:
         pad = ((top, bottom), (left, right))
         self.pixels = np.pad(self.pixels, pad)
         self.known = np.pad(self.known, pad)
+        self.volatile = np.pad(self.volatile, pad)
         self.origin_x += left
         self.origin_y += top
 
@@ -165,15 +183,19 @@ class AreaMap:
 
     # -- writing ----------------------------------------------------------
 
-    def paint(self, x, y, pixels, known=None, mark_dirty=True):
+    def _region(self, x, y, h, w):
+        cx, cy = x + self.origin_x, y + self.origin_y
+        return (slice(cy, cy + h), slice(cx, cx + w))
+
+    def paint(self, x, y, pixels, known=None, mark_dirty=True, volatile=None):
         """
         Writes pixels with their top-left at world (x, y), filling only
-        pixels not yet known. Returns how many pixels became known.
+        pixels not yet known, and adopts any volatile marks given. Returns
+        how many pixels became known.
         """
         h, w = pixels.shape
         self._ensure(x, y, x + w, y + h)
-        cx, cy = x + self.origin_x, y + self.origin_y
-        region = (slice(cy, cy + h), slice(cx, cx + w))
+        region = self._region(x, y, h, w)
         fill = ~self.known[region]
         if known is not None:
             fill &= known
@@ -181,19 +203,51 @@ class AreaMap:
         if new:
             self.pixels[region][fill] = pixels[fill]
             self.known[region] |= fill
+        newly_volatile = False
+        if volatile is not None:
+            marks = volatile & self.known[region] & ~self.volatile[region]
+            if marks.any():
+                self.volatile[region] |= marks
+                newly_volatile = True
+        if mark_dirty and (new or newly_volatile):
+            self._mark_dirty(x, y, x + w, y + h)
+        return new
+
+    def note_changes(self, x, y, pixels, mark_dirty=True):
+        """
+        Compares pixels placed at world (x, y) with the known map and marks
+        known pixels that differ as volatile. Skipped when the frame
+        disagrees with the map too much to trust its placement.
+        """
+        h, w = pixels.shape
+        self._ensure(x, y, x + w, y + h)
+        region = self._region(x, y, h, w)
+        known = self.known[region]
+        count = int(known.sum())
+        if count == 0:
+            return
+        differs = known & (
+            np.abs(self.pixels[region].astype(np.int16) - pixels.astype(np.int16)) > VERIFY_TOLERANCE
+        )
+        if differs.sum() > MAX_LOCATE_MISMATCH * count:
+            return
+        marks = differs & ~self.volatile[region]
+        if marks.any():
+            self.volatile[region] |= marks
             if mark_dirty:
                 self._mark_dirty(x, y, x + w, y + h)
-        return new
 
     def paint_area(self, other, dx, dy, mark_dirty=True):
         """Paints every known pixel of other, translated by (dx, dy)."""
         if other.known_pixels == 0:
             return 0
         x0, y0, _, _ = other.world_bounds()
-        return self.paint(x0 + dx, y0 + dy, other.pixels, other.known, mark_dirty)
+        return self.paint(x0 + dx, y0 + dy, other.pixels, other.known, mark_dirty, other.volatile)
 
     def apply_patch(self, patch, dx=0, dy=0, mark_dirty=False):
-        return self.paint(patch.x + dx, patch.y + dy, patch.pixels, patch.known, mark_dirty)
+        return self.paint(
+            patch.x + dx, patch.y + dy, patch.pixels, patch.known, mark_dirty, patch.volatile
+        )
 
     def pop_patch(self):
         """
@@ -207,9 +261,17 @@ class AreaMap:
         return self.crop_patch(x0, y0, x1, y1)
 
     def crop_patch(self, x0, y0, x1, y1):
-        cx0, cy0 = x0 + self.origin_x, y0 + self.origin_y
-        region = (slice(cy0, cy0 + (y1 - y0)), slice(cx0, cx0 + (x1 - x0)))
-        return Patch(self.area_id, x0, y0, self.pixels[region].copy(), self.known[region].copy())
+        self._ensure(x0, y0, x1, y1)
+        region = self._region(x0, y0, y1 - y0, x1 - x0)
+        volatile = self.volatile[region]
+        return Patch(
+            self.area_id,
+            x0,
+            y0,
+            self.pixels[region].copy(),
+            self.known[region].copy(),
+            volatile.copy() if volatile.any() else None,
+        )
 
     def full_patch(self):
         if self.known_pixels == 0:
@@ -221,6 +283,7 @@ class AreaMap:
         copy = AreaMap(self.area_id if area_id is None else area_id)
         copy.pixels = self.pixels.copy()
         copy.known = self.known.copy()
+        copy.volatile = self.volatile.copy()
         copy.origin_x = self.origin_x - dx
         copy.origin_y = self.origin_y - dy
         return copy
@@ -245,8 +308,10 @@ class AreaMap:
             return []
         fh, fw = frame.shape
         pad_y, pad_x = fh // 2, fw // 2
-        pixels = np.pad(self.pixels, ((pad_y, pad_y), (pad_x, pad_x)))
-        known = np.pad(self.known, ((pad_y, pad_y), (pad_x, pad_x)))
+        pad = ((pad_y, pad_y), (pad_x, pad_x))
+        pixels = np.pad(self.pixels, pad)
+        known = np.pad(self.known, pad)
+        matchable = np.pad(self.known & ~self.volatile, pad)
         # World position of padded-canvas index (0, 0).
         base_x = -self.origin_x - pad_x
         base_y = -self.origin_y - pad_y
@@ -259,15 +324,16 @@ class AreaMap:
                 return []
             pixels = pixels[cy0:cy1, cx0:cx1]
             known = known[cy0:cy1, cx0:cx1]
+            matchable = matchable[cy0:cy1, cx0:cx1]
             base_x += cx0
             base_y += cy0
         if pixels.shape[0] < fh or pixels.shape[1] < fw:
             return []
 
-        candidates = self._coarse_candidates(pixels, known, frame)
+        candidates = self._coarse_candidates(pixels, known, matchable, frame)
         matches = []
         for cx, cy in candidates:
-            refined = self._refine(pixels, known, frame, cx, cy)
+            refined = self._refine(pixels, known, matchable, frame, cx, cy)
             if refined is not None:
                 x, y, mismatch = refined
                 matches.append(Match(self.area_id, x + base_x, y + base_y, mismatch))
@@ -278,24 +344,29 @@ class AreaMap:
                 deduped.append(m)
         return deduped
 
-    def _coarse_candidates(self, pixels, known, frame):
+    def _coarse_candidates(self, pixels, known, matchable, frame):
         fh, fw = frame.shape
         f = COARSE_FACTOR
         if pixels.shape[0] < fh * 2 and pixels.shape[1] < fw * 2:
             f = 1
-        if f > 1:
-            weight = cv2.resize(known.astype(np.float32), None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
-            weighted = cv2.resize(pixels.astype(np.float32) * known, None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
-            small_pixels = np.where(weight > 0, weighted / np.maximum(weight, 1e-6), 0)
-            small_known = weight
-            small_frame = cv2.resize(frame.astype(np.float32), None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
-        else:
-            small_pixels, small_known, small_frame = pixels, known, frame
+
+        def shrink(image):
+            if f == 1:
+                return image.astype(np.float32)
+            return cv2.resize(image.astype(np.float32), None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
+
+        weight = shrink(matchable)
+        small_pixels = np.where(weight > 0, shrink(pixels.astype(np.float32) * matchable) / np.maximum(weight, 1e-6), 0)
+        small_known = shrink(known)
+        small_frame = shrink(frame)
         if small_pixels.shape[0] < small_frame.shape[0] or small_pixels.shape[1] < small_frame.shape[1]:
             return []
-        mse, overlap = _masked_mse(small_pixels, small_known, small_frame)
-        min_overlap = MIN_LOCATE_OVERLAP * small_frame.size * 0.9
-        mse = np.where(overlap >= min_overlap, mse, np.inf)
+        mse, usable = _masked_mse(small_pixels, weight, small_frame)
+        overlap = cv2.matchTemplate(small_known, np.ones_like(small_frame), cv2.TM_CCORR)
+        valid = (overlap >= MIN_LOCATE_OVERLAP * small_frame.size * 0.9) & (
+            usable >= MIN_MATCHABLE_FRACTION * small_frame.size * 0.9
+        )
+        mse = np.where(valid, mse, np.inf)
         order = np.argsort(mse, axis=None)[: COARSE_CANDIDATES * 4]
         picks = []
         for idx in order:
@@ -308,7 +379,7 @@ class AreaMap:
                 break
         return [(x * f, y * f) for x, y in picks]
 
-    def _refine(self, pixels, known, frame, cx, cy):
+    def _refine(self, pixels, known, matchable, frame, cx, cy):
         """Exact full-resolution placement near a coarse candidate."""
         fh, fw = frame.shape
         r = COARSE_FACTOR
@@ -317,18 +388,25 @@ class AreaMap:
         y1 = min(pixels.shape[0], cy + r + fh)
         if x1 - x0 < fw or y1 - y0 < fh:
             return None
-        mse, overlap = _masked_mse(pixels[y0:y1, x0:x1], known[y0:y1, x0:x1], frame)
-        mse = np.where(overlap >= MIN_LOCATE_OVERLAP * frame.size, mse, np.inf)
+        window = (slice(y0, y1), slice(x0, x1))
+        mse, usable = _masked_mse(pixels[window], matchable[window], frame)
+        overlap = cv2.matchTemplate(
+            known[window].astype(np.float32), np.ones(frame.shape, np.float32), cv2.TM_CCORR
+        )
+        valid = (overlap >= MIN_LOCATE_OVERLAP * frame.size) & (
+            usable >= MIN_MATCHABLE_FRACTION * frame.size
+        )
+        mse = np.where(valid, mse, np.inf)
         idx = int(np.argmin(mse))
         y, x = np.unravel_index(idx, mse.shape)
         if not np.isfinite(mse[y, x]):
             return None
         x += x0
         y += y0
-        region_known = known[y:y + fh, x:x + fw]
+        region_matchable = matchable[y:y + fh, x:x + fw]
         diff = np.abs(pixels[y:y + fh, x:x + fw].astype(np.int16) - frame.astype(np.int16)) > VERIFY_TOLERANCE
-        diff &= region_known
-        mismatch = float(diff[region_known].mean())
+        diff &= region_matchable
+        mismatch = float(diff[region_matchable].mean())
         if mismatch > MAX_LOCATE_MISMATCH or _largest_blob_fraction(diff) > MAX_MISMATCH_BLOB_FRACTION:
             return None
         return int(x), int(y), mismatch
