@@ -4,6 +4,8 @@ pillow
 opencv-python
 gymnasium
 stable-baselines3
+# pokemon_red_env saves step info with pandas (stable-baselines3 no longer pulls it in)
+pandas
 # below are for visualization
 tqdm
 rich
