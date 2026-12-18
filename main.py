@@ -209,13 +209,16 @@ if __name__ == "__main__":
         verbose=1,
         device="cpu",
     )  # initialize PPO model
-    model.learn(
-        total_timesteps=episode_length * NUM_CPU * 5,
-        callback=callbacks,
-        tb_log_name="trainer_ppo",
-        progress_bar=True,
-    )
-    model.save(os.path.join(MODEL_DIR, "trainer_ppo_model.zip"))
-    # Closing the workers also makes worker 0's RecordVideo save an episode
-    # still being recorded when training stopped.
-    environments.close()
+    try:
+        model.learn(
+            total_timesteps=episode_length * NUM_CPU * 5,
+            callback=callbacks,
+            tb_log_name="trainer_ppo",
+            progress_bar=True,
+        )
+        model.save(os.path.join(MODEL_DIR, "trainer_ppo_model.zip"))
+    finally:
+        # Closing the workers also makes worker 0's RecordVideo save an episode
+        # still being recorded when training ended or was stopped early
+        # (e.g. Ctrl+C).
+        environments.close()
