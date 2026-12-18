@@ -28,6 +28,11 @@ To run the program:
 ```
 python main.py
 ```
+Training saves a video of every 10th episode of one worker to `videos/<run_id>/`.
+To watch the latest trained model play and save a video of each episode to `videos/<run_id>/`:
+```
+python test.py --run_mode load_from_file --record_video --episodes 1 --episode_length 1000
+```
 
 # Roadmap
 - [x] Create [Gymnasium](https://github.com/Farama-Foundation/Gymnasium) environment for reinforcement learning
@@ -40,5 +45,5 @@ python main.py
 - [ ] Add identification of new areas
   - [ ] Test template matching method
 - [ ] Adjust reward based on exploring map with map stitching and new area identification
-- [ ] Save video of agent runs ([here](https://gymnasium.farama.org/introduction/record_agent/))
+- [x] Save video of agent runs ([here](https://gymnasium.farama.org/introduction/record_agent/)) (Gymnasium `RecordVideo` on an `rgb_array` render mode; training saves every 10th episode of one worker and `test.py --record_video` saves every playback episode, as mp4s under `videos/<run_id>/`)
 - [ ] Optimize training (consider cnn policy [here](https://stable-baselines.readthedocs.io/en/master/modules/policies.html#stable_baselines.common.policies.CnnPolicy) for gpu acceleration)

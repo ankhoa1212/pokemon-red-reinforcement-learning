@@ -1,4 +1,4 @@
-from main import create_env
+from main import VIDEO_DIR, create_env
 from image_checker import DOWNSAMPLE_SIZE, QUANTIZATION_LEVELS
 import os
 import glob
@@ -33,8 +33,21 @@ class RunMode(Enum):
     LOAD_FROM_FILE = 2
     TRAIN_FROM_SCRATCH = 3
 
-def test(episode_length: Optional[int], run_mode=RunMode.MANUAL, debug=False):
-    episode_length = 10  # number of steps per episode
+def latest_model_path():
+    """
+    Returns the most recently written model: the newest training
+    checkpoint or the final model main.py saves, whichever is newer.
+    """
+    candidates = glob.glob(os.path.join(CHECKPOINT_DIR, 'trainer_*.zip'))
+    candidates += glob.glob(os.path.join(MODEL_DIR, 'trainer_ppo_model.zip'))
+    if not candidates:
+        raise FileNotFoundError(
+            f"No model found in {CHECKPOINT_DIR} or {MODEL_DIR}; train one first."
+        )
+    return max(candidates, key=os.path.getctime)
+
+def test(episode_length: int, run_mode=RunMode.MANUAL, debug=False,
+         record_video=False, episodes: Optional[int] = None):
     run_id = f"{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4()}"  # unique run identifier with timestamp
     env_settings = {
         "game_path": "pokemon_red.gb",
@@ -65,19 +78,28 @@ def test(episode_length: Optional[int], run_mode=RunMode.MANUAL, debug=False):
             test.tick()
 
     elif run_mode == RunMode.LOAD_FROM_FILE:
-        env = create_env(env_settings)
         print("Running by loading from file.")
-        latest_checkpoint = None
-        checkpoint_files = glob.glob(os.path.join(CHECKPOINT_DIR, 'trainer_*.zip'))
-        if checkpoint_files:
-            latest_checkpoint = max(checkpoint_files, key=os.path.getctime)
-            print(f"Loading model from checkpoint: {latest_checkpoint}")
-            model = PPO.load(latest_checkpoint, env=env)
-        obs, info = env.reset()
-        while model:
-            action, _states = model.predict(obs, deterministic=False)
-            obs, rewards, terminated, truncated, info = env.step(action)
-            env.render()
+        model_path = latest_model_path()
+        video_folder = os.path.join(VIDEO_DIR, run_id) if record_video else None
+        env = create_env(env_settings, render_mode="rgb_array" if record_video else None,
+                         video_folder=video_folder, video_name_prefix="playback")
+        print(f"Loading model from: {model_path}")
+        model = PPO.load(model_path, env=env)
+        if record_video:
+            print(f"Recording one video per episode to {video_folder}")
+        try:
+            episode = 0
+            while episodes is None or episode < episodes:
+                obs, info = env.reset()
+                terminated = truncated = False
+                while not (terminated or truncated):
+                    action, _states = model.predict(obs, deterministic=False)
+                    obs, rewards, terminated, truncated, info = env.step(action)
+                episode += 1
+        finally:
+            # Also saves the episode RecordVideo is still recording, so a
+            # run stopped early (e.g. Ctrl+C) keeps its partial video.
+            env.close()
     elif run_mode == RunMode.TRAIN_FROM_SCRATCH:
         env = create_env(env_settings)
         print("Training from scratch.")
@@ -109,9 +131,14 @@ def test(episode_length: Optional[int], run_mode=RunMode.MANUAL, debug=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Test PPO agent on Pokemon Red environment.")
-    parser.add_argument('--episode_length', type=int, default=1000000, help='Maximum steps per episode')
-    parser.add_argument('--run_mode', type=RunMode, default=RunMode.MANUAL, help='Select a run mode', choices=list(RunMode))
-    parser.add_argument('--debug', type=bool, default=False, help='Enable debug mode')
+    parser.add_argument('--episode_length', type=int, default=10, help='Maximum steps per episode')
+    parser.add_argument('--run_mode', type=str.upper, default=RunMode.MANUAL.name, help='Select a run mode', choices=[mode.name for mode in RunMode])
+    parser.add_argument('--debug', action='store_true', help='Enable debug mode')
+    parser.add_argument('--record_video', action='store_true',
+                        help=f'LOAD_FROM_FILE only: save one mp4 per episode under {VIDEO_DIR}<run_id>/')
+    parser.add_argument('--episodes', type=int, default=None,
+                        help='LOAD_FROM_FILE only: number of episodes to play (default: until interrupted)')
     args = parser.parse_args()
 
-    test(args.episode_length, run_mode=args.run_mode, debug=args.debug)
+    test(args.episode_length, run_mode=RunMode[args.run_mode], debug=args.debug,
+         record_video=args.record_video, episodes=args.episodes)

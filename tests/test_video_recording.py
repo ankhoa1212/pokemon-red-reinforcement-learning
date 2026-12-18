@@ -1,0 +1,213 @@
+import importlib.util
+import os
+from unittest.mock import patch
+
+import imageio_ffmpeg
+import numpy as np
+import pytest
+from gymnasium.wrappers import RecordVideo
+from stable_baselines3.common.vec_env import DummyVecEnv
+
+from conftest import REPO_ROOT, SCREEN_HEIGHT, SCREEN_WIDTH, default_env_settings, make_frame
+from main import create_env, training_env_fns
+from pokemon_red_env import PokemonRedEnv
+
+
+def build_env(tmp_path, render_mode=None):
+    """Constructs a PokemonRedEnv directly with PyBoy mocked out."""
+    with patch("pokemon_red_env.PyBoy") as mock_pyboy_class:
+        mock_pyboy_class.return_value.screen.ndarray = make_frame(100)
+        return PokemonRedEnv(settings=default_env_settings(tmp_path), render_mode=render_mode)
+
+
+def play_episodes(env, num_episodes, max_steps):
+    """Runs whole episodes, painting the mocked screen a different shade
+    every step so each recorded frame is distinguishable. The screen is
+    repainted in place, like PyBoy's live screen buffer."""
+    screen = env.unwrapped.pyboy.screen.ndarray
+    for _ in range(num_episodes):
+        screen[:] = 0
+        env.reset()
+        for step in range(max_steps):
+            screen[:] = 255 if step % 2 == 0 else 0
+            env.step(0)
+
+
+def load_playback_script():
+    """Imports the repo's test.py by path: `import test` would resolve to
+    the standard library's `test` package instead."""
+    spec = importlib.util.spec_from_file_location("playback_script", REPO_ROOT / "test.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def decoded_frames(path):
+    """Decodes an mp4 back into (frames, rows, cols, 3) uint8 RGB."""
+    reader = imageio_ffmpeg.read_frames(str(path))
+    meta = next(reader)
+    cols, rows = meta["size"]
+    return np.stack([np.frombuffer(frame, np.uint8).reshape(rows, cols, 3) for frame in reader])
+
+
+# --- Happy path ---------------------------------------------------------
+
+def test_metadata_declares_rgb_array_render_mode_and_fps():
+    assert PokemonRedEnv.metadata["render_modes"] == ["rgb_array"]
+    assert PokemonRedEnv.metadata["render_fps"] > 0
+
+
+def test_rgb_array_render_returns_rgb_screen_frame(tmp_path):
+    env = build_env(tmp_path, render_mode="rgb_array")
+    screen = np.arange(SCREEN_HEIGHT * SCREEN_WIDTH * 4, dtype=np.uint32)
+    env.pyboy.screen.ndarray = (screen % 256).astype(np.uint8).reshape(SCREEN_HEIGHT, SCREEN_WIDTH, 4)
+
+    frame = env.render()
+
+    assert frame.shape == (SCREEN_HEIGHT, SCREEN_WIDTH, 3)
+    assert frame.dtype == np.uint8
+    np.testing.assert_array_equal(frame, env.pyboy.screen.ndarray[:, :, :3])
+
+
+def test_create_env_records_one_full_video_per_episode(tmp_path):
+    max_steps = 4
+    settings = default_env_settings(tmp_path, max_steps=max_steps)
+    video_folder = tmp_path / "videos"
+    with patch("pokemon_red_env.PyBoy") as mock_pyboy_class:
+        mock_pyboy_class.return_value.screen.ndarray = make_frame(100)
+        env = create_env(
+            settings,
+            render_mode="rgb_array",
+            video_folder=str(video_folder),
+            video_name_prefix="playback",
+        )
+        play_episodes(env, num_episodes=2, max_steps=max_steps)
+        env.close()
+
+    # create_env's own reset is not recorded, so there is no one-frame
+    # video in front of the two real episodes.
+    assert sorted(os.listdir(video_folder)) == [
+        "playback-episode-0.mp4",
+        "playback-episode-1.mp4",
+    ]
+    frames = decoded_frames(video_folder / "playback-episode-0.mp4")
+    # One frame for the reset plus one per step.
+    assert frames.shape == (max_steps + 1, SCREEN_HEIGHT, SCREEN_WIDTH, 3)
+    # The frames follow the screen (black reset, then white/black steps)
+    # rather than all repeating the last screen.
+    assert frames[0].mean() < 30
+    assert frames[1].mean() > 225
+    assert frames[2].mean() < 30
+
+
+def test_create_env_records_only_every_nth_episode(tmp_path):
+    max_steps = 2
+    settings = default_env_settings(tmp_path, max_steps=max_steps)
+    video_folder = tmp_path / "videos"
+    with patch("pokemon_red_env.PyBoy") as mock_pyboy_class:
+        mock_pyboy_class.return_value.screen.ndarray = make_frame(100)
+        env = create_env(
+            settings,
+            render_mode="rgb_array",
+            video_folder=str(video_folder),
+            video_name_prefix="training",
+            video_episode_interval=2,
+        )
+        play_episodes(env, num_episodes=4, max_steps=max_steps)
+        env.close()
+
+    assert sorted(os.listdir(video_folder)) == [
+        "training-episode-0.mp4",
+        "training-episode-2.mp4",
+    ]
+
+
+# --- Integration ---------------------------------------------------------
+
+def test_training_env_fns_records_worker_zero_only(tmp_path):
+    max_steps = 3
+    settings = default_env_settings(tmp_path, max_steps=max_steps)
+    video_folder = tmp_path / "videos"
+    with patch("pokemon_red_env.PyBoy") as mock_pyboy_class:
+        mock_pyboy_class.return_value.screen.ndarray = make_frame(100)
+        vec_env = DummyVecEnv(training_env_fns(settings, 3, str(video_folder)))
+        try:
+            assert isinstance(vec_env.envs[0], RecordVideo)
+            assert not any(isinstance(env, RecordVideo) for env in vec_env.envs[1:])
+            # Each worker is built with its own env_id (seeded seed + env_id),
+            # not the comprehension's last index.
+            assert [env.unwrapped.np_random_seed for env in vec_env.envs] == [0, 1, 2]
+
+            vec_env.reset()
+            for _ in range(max_steps):
+                vec_env.step(np.zeros(3, dtype=np.int64))
+        finally:
+            vec_env.close()
+
+    # The VecEnv auto-resets every worker when its episode ends, which is
+    # what makes worker 0's recorder save episode 0.
+    assert os.listdir(video_folder) == ["training-episode-0.mp4"]
+
+
+def test_training_env_fns_without_video_folder_does_not_render(tmp_path):
+    settings = default_env_settings(tmp_path)
+    with patch("pokemon_red_env.PyBoy") as mock_pyboy_class:
+        mock_pyboy_class.return_value.screen.ndarray = make_frame(100)
+        vec_env = DummyVecEnv(training_env_fns(settings, 2))
+        try:
+            assert not any(isinstance(env, RecordVideo) for env in vec_env.envs)
+            assert vec_env.render_mode is None
+        finally:
+            vec_env.close()
+
+
+def test_latest_model_path_picks_newest_checkpoint_or_final_model(tmp_path, monkeypatch):
+    playback = load_playback_script()
+    monkeypatch.chdir(tmp_path)
+    os.makedirs(playback.CHECKPOINT_DIR)
+    os.makedirs(playback.MODEL_DIR)
+    final_model = os.path.join(playback.MODEL_DIR, "trainer_ppo_model.zip")
+    checkpoint = os.path.join(playback.CHECKPOINT_DIR, "trainer_100_steps.zip")
+    for path in (final_model, checkpoint):
+        open(path, "wb").close()
+
+    with patch("os.path.getctime", side_effect={final_model: 2.0, checkpoint: 1.0}.get):
+        assert playback.latest_model_path() == final_model
+    with patch("os.path.getctime", side_effect={final_model: 1.0, checkpoint: 2.0}.get):
+        assert playback.latest_model_path() == checkpoint
+
+
+# --- Edge case -----------------------------------------------------------
+
+def test_rgb_array_render_returns_a_copy_not_the_live_screen_buffer(tmp_path):
+    """pyboy.screen.ndarray is a view of the emulator's live buffer, which
+    PyBoy overwrites in place every tick. A recorder holding views instead
+    of copies would end up with every frame showing the last screen."""
+    env = build_env(tmp_path, render_mode="rgb_array")
+    live_buffer = make_frame(10)
+    env.pyboy.screen.ndarray = live_buffer
+
+    frame = env.render()
+    live_buffer[:] = 200
+
+    assert (frame == 10).all()
+
+
+def test_render_without_render_mode_returns_none(tmp_path):
+    env = build_env(tmp_path)
+
+    assert env.render() is None
+
+
+def test_unsupported_render_mode_is_rejected(tmp_path):
+    with pytest.raises(ValueError, match="human"):
+        build_env(tmp_path, render_mode="human")
+
+
+def test_latest_model_path_without_any_model_raises(tmp_path, monkeypatch):
+    playback = load_playback_script()
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(FileNotFoundError):
+        playback.latest_model_path()
+

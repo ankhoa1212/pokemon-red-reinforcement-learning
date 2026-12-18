@@ -7,6 +7,8 @@ stable-baselines3
 # below are for visualization
 tqdm
 rich
+# below are for saving videos of agent runs
+moviepy
 # below are for logging with tensorboard
 tensorboard
 # below are for testing

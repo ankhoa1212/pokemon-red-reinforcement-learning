@@ -27,3 +27,4 @@ images/master_map.prev.png
 # Ignore run data folders
 env_data/
 checkpoints/
+videos/

@@ -43,8 +43,24 @@ def worker_data_directory(env_data_directory, worker_id):
 
 class PokemonRedEnv(Env):
 
-    def __init__(self, settings=None):
+    # "rgb_array" is the mode Gymnasium's RecordVideo wrapper needs (see
+    # render()). Live viewing is not a Gymnasium render mode here: it is
+    # PyBoy's own window, toggled by settings["view"].
+    #
+    # render_fps only sets the playback speed of recorded videos, which
+    # capture one frame per agent step. Each step advances the emulator
+    # settings["frame_rate"] ticks (24 by default, i.e. 0.4s of game time
+    # at the Game Boy's ~60Hz), so 15 fps plays back at ~6x real time.
+    metadata = {"render_modes": ["rgb_array"], "render_fps": 15}
+
+    def __init__(self, settings=None, render_mode=None):
         super().__init__()
+        if render_mode is not None and render_mode not in self.metadata["render_modes"]:
+            raise ValueError(
+                f"Unsupported render_mode {render_mode!r}; "
+                f"expected None or one of {self.metadata['render_modes']}"
+            )
+        self.render_mode = render_mode
         self.id = uuid.uuid4()
         self.game_path = settings["game_path"]
         self.start_state_path = settings["start_state_path"]
@@ -230,7 +246,19 @@ class PokemonRedEnv(Env):
         self.visit_counts = counts
 
     def render(self):
-        return self.pyboy.screen.image
+        """
+        Returns the current screen as an (rows, cols, 3) uint8 RGB array
+        when render_mode is "rgb_array", and None otherwise (the Gymnasium
+        convention for an environment created without a render mode).
+
+        The frame is a copy: pyboy.screen.ndarray is a view of the
+        emulator's live screen buffer, so returning it (or a slice of it)
+        directly would make every frame a recorder collected end up
+        showing whatever the screen displays last.
+        """
+        if self.render_mode != "rgb_array":
+            return None
+        return self.pyboy.screen.ndarray[:, :, :3].copy()
 
     def close(self):
         self.pyboy.stop()

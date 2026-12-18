@@ -2,6 +2,7 @@ import gymnasium as gym
 import pokemon_red_env  # noqa: F401 -- import triggers gym.register(pokemon_red_env.ENV_ID)
 from image_checker import DOWNSAMPLE_SIZE, QUANTIZATION_LEVELS
 from gymnasium.utils.env_checker import check_env
+from gymnasium.wrappers import RecordVideo
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import (
     CallbackList,
@@ -20,6 +21,7 @@ CHECKPOINT_DIR = "checkpoints/"  # directory to save checkpoints
 LOG_DIR = "logs/"  # directory to save logs
 MODEL_DIR = "models/"  # directory to save models
 ENV_DATA_DIR = "env_data/"  # directory to save environment data
+VIDEO_DIR = "videos/"  # directory to save recorded agent videos
 
 SCREENSHOT_FILENAME = "screenshot.png"  # screenshot filename
 MASTER_MAP_FILENAME = "master_map.png"  # master map filename
@@ -36,8 +38,35 @@ SYNC_INTERVAL = 1
 # call than the visit-count merge (see TensorBoardCallback).
 STITCH_SYNC_INTERVAL = 10
 
+# Training records every Nth episode of worker 0 only (one mp4 per recorded
+# episode under VIDEO_DIR/<run_id>/), so the other workers never render
+# and the encode cost is amortized over N episodes. Set to None to
+# disable. A recorded episode is buffered in memory until it ends, at
+# ~69KB per step (one 144x160 RGB frame), so keep this in mind alongside
+# max_steps.
+TRAINING_VIDEO_EPISODE_INTERVAL = 10
 
-def create_env(env_settings, env_id=0, debug=False, seed=0):
+
+def create_env(
+    env_settings,
+    env_id=0,
+    debug=False,
+    seed=0,
+    render_mode=None,
+    video_folder=None,
+    video_name_prefix="rl-video",
+    video_episode_interval=1,
+):
+    """
+    Builds one PokemonRedEnv through gym.make and resets it.
+
+    When video_folder is given (which requires render_mode="rgb_array"),
+    the environment is wrapped in Gymnasium's RecordVideo, saving every
+    video_episode_interval-th episode (counted from the first reset after
+    this function returns) as
+    <video_folder>/<video_name_prefix>-episode-<n>.mp4 once that episode
+    ends or the environment is closed.
+    """
     set_random_seed(seed)
     # Give this environment instance its own deep copy of env_settings,
     # rather than a shared reference -- under SubprocVecEnv each worker
@@ -46,14 +75,51 @@ def create_env(env_settings, env_id=0, debug=False, seed=0):
     # environment instances mutate the same visit_counts dict by accident
     # before the cross-worker merge is what reconciles their state.
     settings = deepcopy(env_settings)
-    env = gym.make(pokemon_red_env.ENV_ID, settings=settings)
+    env = gym.make(pokemon_red_env.ENV_ID, settings=settings, render_mode=render_mode)
     env.reset(seed=seed + env_id)
     if debug:
         try:
             check_env(env)
         except Exception as e:
             print(f"Environment check failed: {e}")
+    if video_folder is not None:
+        # Wrapped only after the reset above: every caller resets again
+        # (VecEnv construction, or a playback loop) before stepping, and
+        # wrapping earlier would save that throwaway first reset as a
+        # one-frame "episode 0" video.
+        env = RecordVideo(
+            env,
+            video_folder=video_folder,
+            name_prefix=video_name_prefix,
+            episode_trigger=lambda episode_id: episode_id % video_episode_interval == 0,
+        )
     return env
+
+
+def training_env_fns(env_settings, num_envs, video_folder=None):
+    """
+    Builds the per-worker constructors for the training VecEnv.
+
+    With a video_folder, only worker 0 records (every
+    TRAINING_VIDEO_EPISODE_INTERVAL-th episode, as training-episode-<n>.mp4),
+    but every worker gets render_mode="rgb_array": Stable-Baselines3's
+    VecEnv requires all workers to share one render_mode, and render() is
+    only ever called by worker 0's recorder, so the others pay nothing.
+    """
+    render_mode = "rgb_array" if video_folder is not None else None
+    # `i=i` binds each worker's own index at definition time; a bare
+    # closure would see the comprehension's final i in every worker.
+    return [
+        lambda i=i: create_env(
+            env_settings,
+            env_id=i,
+            render_mode=render_mode,
+            video_folder=video_folder if i == 0 else None,
+            video_name_prefix="training",
+            video_episode_interval=TRAINING_VIDEO_EPISODE_INTERVAL,
+        )
+        for i in range(num_envs)
+    ]
 
 
 if __name__ == "__main__":
@@ -80,16 +146,18 @@ if __name__ == "__main__":
         "hash_quantization_levels": QUANTIZATION_LEVELS,
     }
 
+    training_video_folder = (
+        os.path.join(VIDEO_DIR, run_id)
+        if TRAINING_VIDEO_EPISODE_INTERVAL is not None
+        else None
+    )
+    env_fns = training_env_fns(env_settings, NUM_CPU, training_video_folder)
     try:
         # raise Exception("Forcing DummyVecEnv for testing purposes")
-        environments = SubprocVecEnv(
-            [lambda: create_env(env_settings, env_id=i) for i in range(NUM_CPU)]
-        )
+        environments = SubprocVecEnv(env_fns)
     except Exception as e:
         print(f"SubprocVecEnv failed, falling back to DummyVecEnv: {e}")
-        environments = DummyVecEnv(
-            [lambda: create_env(env_settings, env_id=i) for i in range(NUM_CPU)]
-        )
+        environments = DummyVecEnv(env_fns)
 
     checkpoint_callback = CheckpointCallback(
         save_freq=episode_length // 2,
@@ -148,3 +216,6 @@ if __name__ == "__main__":
         progress_bar=True,
     )
     model.save(os.path.join(MODEL_DIR, "trainer_ppo_model.zip"))
+    # Closing the workers also makes worker 0's RecordVideo save an episode
+    # still being recorded when training stopped.
+    environments.close()
