@@ -12,7 +12,9 @@ from stable_baselines3.common.utils import set_random_seed
 from stable_baselines3.common.vec_env import SubprocVecEnv, DummyVecEnv
 from tensorboard_callback import TensorBoardCallback
 from copy import deepcopy
+import multiprocessing
 import os
+import signal
 import uuid
 import datetime
 
@@ -96,6 +98,32 @@ def create_env(
     return env
 
 
+def make_training_worker(env_settings, env_id, render_mode=None, video_folder=None):
+    """
+    Builds one training worker's environment (see training_env_fns).
+
+    Inside a SubprocVecEnv worker process it first ignores SIGINT. Ctrl+C
+    reaches the whole foreground process group, and Stable-Baselines3's
+    worker loop exits on KeyboardInterrupt without closing its env, which
+    would lose the episode worker 0 is recording and leave the main
+    process's VecEnv.close() talking to dead pipes. Ignoring it in the
+    workers leaves the interrupt to the main process alone, whose
+    VecEnv.close() then closes every worker normally. Under the DummyVecEnv
+    fallback this runs in the main process itself, which must keep
+    handling Ctrl+C, so the handler is only changed in a child process.
+    """
+    if multiprocessing.parent_process() is not None:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    return create_env(
+        env_settings,
+        env_id=env_id,
+        render_mode=render_mode,
+        video_folder=video_folder,
+        video_name_prefix="training",
+        video_episode_interval=TRAINING_VIDEO_EPISODE_INTERVAL,
+    )
+
+
 def training_env_fns(env_settings, num_envs, video_folder=None):
     """
     Builds the per-worker constructors for the training VecEnv.
@@ -110,13 +138,11 @@ def training_env_fns(env_settings, num_envs, video_folder=None):
     # `i=i` binds each worker's own index at definition time; a bare
     # closure would see the comprehension's final i in every worker.
     return [
-        lambda i=i: create_env(
+        lambda i=i: make_training_worker(
             env_settings,
             env_id=i,
             render_mode=render_mode,
             video_folder=video_folder if i == 0 else None,
-            video_name_prefix="training",
-            video_episode_interval=TRAINING_VIDEO_EPISODE_INTERVAL,
         )
         for i in range(num_envs)
     ]
@@ -219,7 +245,6 @@ if __name__ == "__main__":
         model.save(os.path.join(MODEL_DIR, "trainer_ppo_model.zip"))
     finally:
         # Closing the workers also makes worker 0's RecordVideo save an episode
-        # still being recorded when training ends or learn/save raises. A
-        # Ctrl+C only saves it on the DummyVecEnv path: SubprocVecEnv workers
-        # receive the SIGINT too and exit without closing their env.
+        # still being recorded when training ends, learn/save raises, or it is
+        # stopped with Ctrl+C (workers ignore SIGINT, see make_training_worker).
         environments.close()

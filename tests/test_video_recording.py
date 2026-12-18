@@ -1,12 +1,16 @@
+import functools
 import importlib.util
 import os
+import signal
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 
 import imageio_ffmpeg
 import numpy as np
 import pytest
 from gymnasium.wrappers import RecordVideo
-from stable_baselines3.common.vec_env import DummyVecEnv
+from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 
 from conftest import REPO_ROOT, SCREEN_HEIGHT, SCREEN_WIDTH, default_env_settings, make_frame
 from main import create_env, training_env_fns
@@ -147,6 +151,53 @@ def test_training_env_fns_records_worker_zero_only(tmp_path):
     # The VecEnv auto-resets every worker when its episode ends, which is
     # what makes worker 0's recorder save episode 0.
     assert os.listdir(video_folder) == ["training-episode-0.mp4"]
+
+
+def _recording_training_worker_in_subprocess(video_folder, max_steps):
+    """Runs inside a SubprocVecEnv worker process: builds worker 0 through
+    training_env_fns, with PyBoy mocked locally since a mock applied in the
+    parent process can't cross the process boundary."""
+    settings = default_env_settings(Path(tempfile.mkdtemp()), max_steps=max_steps)
+    with patch("pokemon_red_env.PyBoy") as mock_pyboy_class:
+        mock_pyboy_class.return_value.screen.ndarray = make_frame(100)
+        return training_env_fns(settings, 1, video_folder)[0]()
+
+
+def test_ctrl_c_in_subproc_worker_still_saves_in_progress_video(tmp_path):
+    """Ctrl+C sends SIGINT to every process in the foreground group, workers
+    included. The worker must survive it so the main process's close()
+    still reaches it and its recorder writes the unfinished episode."""
+    video_folder = tmp_path / "videos"
+    vec_env = SubprocVecEnv(
+        [functools.partial(_recording_training_worker_in_subprocess, str(video_folder), 100)]
+    )
+    try:
+        vec_env.reset()
+        for _ in range(3):
+            vec_env.step(np.zeros(1, dtype=np.int64))
+
+        os.kill(vec_env.processes[0].pid, signal.SIGINT)
+
+        # A worker that exited on the SIGINT can no longer answer.
+        assert vec_env.get_attr("steps") == [3]
+    finally:
+        vec_env.close()
+
+    assert os.listdir(video_folder) == ["training-episode-0.mp4"]
+    # The reset frame plus the three steps taken before the interrupt.
+    assert len(decoded_frames(video_folder / "training-episode-0.mp4")) == 4
+
+
+def test_make_training_worker_keeps_ctrl_c_in_the_main_process(tmp_path):
+    """Under the DummyVecEnv fallback workers are built in the main process,
+    which must keep handling Ctrl+C."""
+    handler_before = signal.getsignal(signal.SIGINT)
+    with patch("pokemon_red_env.PyBoy") as mock_pyboy_class:
+        mock_pyboy_class.return_value.screen.ndarray = make_frame(100)
+        env = training_env_fns(default_env_settings(tmp_path), 1)[0]()
+    env.close()
+
+    assert signal.getsignal(signal.SIGINT) is handler_before
 
 
 def test_training_env_fns_without_video_folder_does_not_render(tmp_path):
