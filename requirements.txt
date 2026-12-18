@@ -1,4 +1,5 @@
-pyboy
+# start_states/*.state were saved with PyBoy 2.6 and fail to load in 2.7+
+pyboy<2.7
 pillow
 opencv-python
 gymnasium
