@@ -219,6 +219,7 @@ if __name__ == "__main__":
         model.save(os.path.join(MODEL_DIR, "trainer_ppo_model.zip"))
     finally:
         # Closing the workers also makes worker 0's RecordVideo save an episode
-        # still being recorded when training ended or was stopped early
-        # (e.g. Ctrl+C).
+        # still being recorded when training ends or learn/save raises. A
+        # Ctrl+C only saves it on the DummyVecEnv path: SubprocVecEnv workers
+        # receive the SIGINT too and exit without closing their env.
         environments.close()
