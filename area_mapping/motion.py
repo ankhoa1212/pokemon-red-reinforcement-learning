@@ -6,6 +6,9 @@ Every consecutive pair of frames is classified as one of:
 - STILL: nothing changed.
 - SHIFT: one integer translation explains the change across the screen,
   i.e. the camera moved.
+- MIXED: translations explain the change, but in more than one direction
+  (sprites sliding in from both sides of a battle screen), so separate
+  objects moved rather than the camera.
 - LOCAL_CHANGE: most of the screen is unchanged and only a small part
   changed (a sprite stepped, a tile animated, a dialog advanced).
 - BREAK: anything else (a door, a fade, a battle, a full-screen menu).
@@ -30,14 +33,30 @@ PIXEL_TOLERANCE = 8
 # little structure to register reliably, e.g. a fade to black or white.
 MIN_TEXTURE_STD = 8.0
 
-# A candidate shift is accepted only if, after applying it, at most this
-# fraction of the overlapping pixels still disagree (moving sprites and the
-# player's walk animation account for the residue).
-MAX_SHIFT_MISMATCH = 0.05
+# A shift must explain the large majority of the screen: at most this
+# fraction of the overlap may still mismatch after applying it, whatever
+# the cause. True camera steps beside animated water peaked near 13%; a
+# mid-fade palette change leaves about 26%.
+MAX_SHIFT_MISMATCH = 0.2
 
-# The shifted mismatch must also be clearly better than doing nothing:
-# below this fraction of the unshifted mismatch.
-SHIFT_ADVANTAGE = 0.5
+# Within that, a candidate shift is judged only on pixels that tell the two hypotheses
+# apart. Pixels that mismatch both with and without the shift (animated
+# tiles, moving sprites) are evidence for neither. "Against" pixels match
+# without the shift but not with it; "support" pixels match with the shift
+# but not without it.
+#
+# At most this fraction of the overlap may be against the shift. On real
+# frames, true camera steps peaked at 2.3%, even beside animated water;
+# the rest is headroom for denser animation. False shifts are stopped by
+# MAX_SHIFT_MISMATCH, the support checks, and TWO_WAY_SUPPORT_RATIO.
+MAX_SHIFT_CONTRADICTION = 0.04
+
+# Support must outweigh contradiction by at least this factor...
+SHIFT_SUPPORT_RATIO = 4
+
+# ...and cover at least this fraction of the overlap. True camera steps
+# had at least 11%.
+MIN_SHIFT_SUPPORT = 0.02
 
 # An unshifted mismatch at or below this fraction is a local change that
 # keeps the current segment alive; above it the frame is a break.
@@ -57,6 +76,19 @@ MAX_STATIC_CELL_FRACTION = 0.15
 # to verify and are treated as breaks.
 MAX_SHIFT_SCREEN_FRACTION = 0.5
 
+# How many phase-correlation peaks are verified as shift candidates. The
+# strongest peak is not always the camera shift: large animated regions
+# (water) and sprites fixed on screen (the player) can make "no shift"
+# the strongest peak even while the camera moved.
+SHIFT_CANDIDATES = 4
+
+# A camera move has one direction. When the opposite translation is
+# supported by at least this fraction of the chosen shift's support,
+# separate objects are moving different ways (sprites sliding in from both
+# sides of a battle screen), so the frame is MIXED, not a camera move. True
+# camera steps peaked at 0.38 on real frames; battle intros started at 0.67.
+TWO_WAY_SUPPORT_RATIO = 0.5
+
 # A frame pair whose unshifted mismatch exceeds this fraction counts as a
 # "big change" observation for fixed-band learning.
 BIG_CHANGE_FRACTION = 0.25
@@ -75,6 +107,7 @@ MAX_BAND_FRACTION = 0.25
 class Motion(Enum):
     STILL = "still"
     SHIFT = "shift"
+    MIXED = "mixed"
     LOCAL_CHANGE = "local_change"
     BREAK = "break"
 
@@ -141,6 +174,44 @@ def _overlap_slices(shape, dx, dy):
     return (prev_rows, prev_cols), (cur_rows, cur_cols)
 
 
+def _shift_candidates(a, b, count):
+    """
+    The strongest non-zero integer translations of phase correlation
+    between a and b, strongest first, in cv2.phaseCorrelate's convention
+    (content at (x, y) in a appears at (x + dx, y + dy) in b).
+    """
+    fa = cv2.dft(a.astype(np.float32), flags=cv2.DFT_COMPLEX_OUTPUT)
+    fb = cv2.dft(b.astype(np.float32), flags=cv2.DFT_COMPLEX_OUTPUT)
+    spectrum = cv2.mulSpectrums(fb, fa, 0, conjB=True)
+    magnitude = np.maximum(cv2.magnitude(spectrum[..., 0], spectrum[..., 1]), 1e-9)
+    spectrum /= magnitude[..., None]
+    surface = cv2.idft(spectrum, flags=cv2.DFT_REAL_OUTPUT | cv2.DFT_SCALE)
+    height, width = surface.shape
+    flat = surface.ravel()
+    top = np.argpartition(flat, -count * 8)[-count * 8:]
+    candidates = []
+    for idx in top[np.argsort(flat[top])[::-1]]:
+        y, x = np.unravel_index(idx, surface.shape)
+        dy = int(y) - height if y > height // 2 else int(y)
+        dx = int(x) - width if x > width // 2 else int(x)
+        if (dx, dy) == (0, 0):
+            continue
+        if any(abs(dx - cx) <= 1 and abs(dy - cy) <= 1 for cx, cy in candidates):
+            continue
+        candidates.append((dx, dy))
+        if len(candidates) == count:
+            break
+    return candidates
+
+
+def _support(a, b, unshifted, dx, dy):
+    """Fraction of the overlap that translation (dx, dy) explains but
+    stillness does not."""
+    prev_slice, cur_slice = _overlap_slices(a.shape, dx, dy)
+    shifted = _mismatch_mask(a[prev_slice], b[cur_slice])
+    return float((unshifted[cur_slice] & ~shifted).mean())
+
+
 def _static_cell_fraction(cur, shifted_mismatch, unshifted_mismatch):
     """
     Fraction of textured cells that "nothing moved" explains but the shift
@@ -189,24 +260,29 @@ def classify_motion(prev, cur, region=None):
     if unshifted_fraction == 0.0:
         return FrameMotion(Motion.STILL)
 
-    (dx, dy), _ = cv2.phaseCorrelate(a.astype(np.float32), b.astype(np.float32))
-    dx, dy = int(round(dx)), int(round(dy))
     height, width = a.shape
-    in_range = (
-        abs(dx) < width * MAX_SHIFT_SCREEN_FRACTION
-        and abs(dy) < height * MAX_SHIFT_SCREEN_FRACTION
-    )
-    if (dx, dy) != (0, 0) and in_range:
+    best = None
+    for dx, dy in _shift_candidates(a, b, SHIFT_CANDIDATES):
+        if abs(dx) >= width * MAX_SHIFT_SCREEN_FRACTION or abs(dy) >= height * MAX_SHIFT_SCREEN_FRACTION:
+            continue
         prev_slice, cur_slice = _overlap_slices(a.shape, dx, dy)
         shifted = _mismatch_mask(a[prev_slice], b[cur_slice])
-        shifted_fraction = float(shifted.mean())
+        still = unshifted[cur_slice]
+        against = float((shifted & ~still).mean())
+        support = float((still & ~shifted).mean())
         if (
-            shifted_fraction <= MAX_SHIFT_MISMATCH
-            and shifted_fraction < SHIFT_ADVANTAGE * unshifted_fraction
-            and _static_cell_fraction(b[cur_slice], shifted, unshifted[cur_slice])
-            <= MAX_STATIC_CELL_FRACTION
+            shifted.mean() <= MAX_SHIFT_MISMATCH
+            and against <= MAX_SHIFT_CONTRADICTION
+            and support >= max(MIN_SHIFT_SUPPORT, SHIFT_SUPPORT_RATIO * against)
+            and (best is None or against < best[0])
+            and _static_cell_fraction(b[cur_slice], shifted, still) <= MAX_STATIC_CELL_FRACTION
         ):
-            return FrameMotion(Motion.SHIFT, dx, dy, unshifted_fraction)
+            best = (against, dx, dy, support)
+    if best is not None:
+        _, dx, dy, support = best
+        if _support(a, b, unshifted, -dx, -dy) >= TWO_WAY_SUPPORT_RATIO * support:
+            return FrameMotion(Motion.MIXED, unshifted_mismatch=unshifted_fraction)
+        return FrameMotion(Motion.SHIFT, dx, dy, unshifted_fraction)
 
     if unshifted_fraction <= MAX_LOCAL_CHANGE:
         return FrameMotion(Motion.LOCAL_CHANGE, unshifted_mismatch=unshifted_fraction)

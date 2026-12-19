@@ -163,3 +163,81 @@ def test_a_clearly_best_candidate_is_unambiguous():
     matches = [Match(0, 0, 0, 0.001), Match(0, 64, 0, 0.12)]
 
     assert best_unambiguous(matches) == matches[0]
+
+
+# --- Volatile pixels --------------------------------------------------------
+
+def test_note_changes_marks_known_pixels_that_differ(world):
+    area = _mapped(world, [(0, 0)])
+    view = window(world, 0, 0)
+    view[100:120, 20:40] = 255 - view[100:120, 20:40]
+
+    area.note_changes(0, 0, view)
+
+    patch = area.crop_patch(0, 0, 160, 144)
+    changed = view != window(world, 0, 0)
+    assert patch.volatile is not None
+    assert np.array_equal(patch.volatile, changed & (np.abs(view.astype(int) - window(world, 0, 0)) > 16))
+
+
+def test_note_changes_ignores_a_frame_that_does_not_fit_the_map(world):
+    area = _mapped(world, [(0, 0)])
+
+    area.note_changes(0, 0, window(make_world(seed=55), 0, 0))
+
+    assert not area.volatile.any()
+
+
+def _animation_phase(world, seed):
+    """The view at (64, 0) with its bottom band in one animation phase."""
+    view = window(world, 64, 0)
+    view[120:144, :] = np.random.RandomState(seed).choice([0, 85, 153, 255], size=(24, 160))
+    return view
+
+
+def test_locate_ignores_volatile_regions(world):
+    """Covers AE2 outdoors: an animated region seen changing is excluded,
+    so re-entry still matches whichever phase the animation is in."""
+    area = _mapped(world, [(x, 0) for x in range(0, 320, 16)])
+    assert best_unambiguous(area.locate(_animation_phase(world, 1))) is None
+    area.note_changes(64, 0, _animation_phase(world, 1))
+    area.note_changes(64, 0, _animation_phase(world, 2))
+
+    match = best_unambiguous(area.locate(_animation_phase(world, 1)))
+
+    assert (match.x, match.y) == (64, 0)
+
+
+def test_volatile_marks_travel_with_patches(world):
+    area = _mapped(world, [(0, 0)])
+    view = window(world, 0, 0)
+    view[10:30, 10:30] = 255 - view[10:30, 10:30]
+    area.note_changes(0, 0, view)
+    copy = AreaMap(0)
+
+    copy.apply_patch(area.pop_patch())
+
+    assert copy.volatile.sum() == area.volatile.sum() > 0
+
+
+def test_locate_finds_a_view_in_a_large_repetitive_map_with_volatile_regions():
+    """Regression from the real run: on a big, repetitive outdoor map where
+    animated water and baked-in sprites made a third of the pixels
+    volatile, the coarse search ranked small flat overlaps above the true
+    placement and missed it."""
+    world = make_world(height=480, width=480, seed=12, tileset_size=6)
+    world[200:280, 40:440] = 255  # a long flat path
+    area = AreaMap(0)
+    area.paint(0, 0, world)
+    rng = np.random.RandomState(0)
+    for _ in range(60):
+        y, x = rng.randint(0, 460), rng.randint(0, 460)
+        area.volatile[y:y + 20, x:x + 20] = True
+    area.volatile[300:400, :] = True
+
+    found = 0
+    for x, y in [(16, 16), (160, 40), (300, 120), (64, 170), (240, 300)]:
+        match = best_unambiguous(area.locate(window(world, x, y)))
+        found += match is not None and (match.x, match.y) == (x, y)
+
+    assert found == 5

@@ -3,7 +3,14 @@ import pytest
 
 import area_mapping.mapper as mapper_module
 from area_mapping.mapper import AreaMapper
-from synthetic_world import load_bedroom_frames, make_world, walk, window, with_sprite
+from synthetic_world import (
+    battle_frame,
+    load_bedroom_frames,
+    make_world,
+    walk,
+    window,
+    with_sprite,
+)
 
 EAST = (16, 0)
 WEST = (-16, 0)
@@ -113,6 +120,26 @@ def test_battle_screen_shake_never_creates_an_area(town):
 
     assert revealed == 0
     assert len(mapper.areas) == 1
+
+
+def test_battle_intro_slides_and_hit_shakes_never_create_an_area(town):
+    """Covers AE3: sprites sliding in from both sides, then whole-screen
+    hit shakes, add up to more than the promotion displacement, but a
+    battle screen is not a place. The town resumes after the battle."""
+    mapper = AreaMapper()
+    frames, _ = walk(town, (0, 0), [EAST] * 3)
+    _feed(mapper, frames)
+    black = np.zeros((144, 160), dtype=np.uint8)
+    battle = [battle_frame(slide=s) for s in (0, 48, 96)]
+    battle += [battle_frame(slide=96, shake=dx) for dx in (0, 3, 0, -3, 0, 3, 6, 9, 12, 15, 18)]
+
+    revealed = _feed(mapper, [black] + battle + [black, frames[-1]])
+    back, _ = walk(town, (48, 0), [EAST])
+    revealed += _feed(mapper, back[1:])
+
+    assert revealed == 144 * 16
+    assert len(mapper.areas) == 1
+    assert mapper.current_area_id == -1
 
 
 def test_still_camera_with_moving_npc_keeps_the_segment(town, monkeypatch):

@@ -355,8 +355,12 @@ class AreaMap:
                 return image.astype(np.float32)
             return cv2.resize(image.astype(np.float32), None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
 
-        weight = shrink(matchable)
-        small_pixels = np.where(weight > 0, shrink(pixels.astype(np.float32) * matchable) / np.maximum(weight, 1e-6), 0)
+        # Only coarse cells made entirely of stable pixels are compared: a
+        # partly volatile cell averages different pixels on the map side
+        # than on the frame side.
+        coverage = shrink(matchable)
+        small_pixels = np.where(coverage > 0, shrink(pixels.astype(np.float32) * matchable) / np.maximum(coverage, 1e-6), 0)
+        weight = (coverage > 0.999).astype(np.float32)
         small_known = shrink(known)
         small_frame = shrink(frame)
         if small_pixels.shape[0] < small_frame.shape[0] or small_pixels.shape[1] < small_frame.shape[1]:
@@ -366,7 +370,14 @@ class AreaMap:
         valid = (overlap >= MIN_LOCATE_OVERLAP * small_frame.size * 0.9) & (
             usable >= MIN_MATCHABLE_FRACTION * small_frame.size * 0.9
         )
-        mse = np.where(valid, mse, np.inf)
+        # Rank by expected error over the whole frame: pixels without map
+        # evidence are charged the frame's own variance (the error expected
+        # by chance), so a placement overlapping a small, flat part of the
+        # map cannot outrank one that matches over far more pixels.
+        chance = float(small_frame.var())
+        size = small_frame.size
+        score = (np.where(np.isfinite(mse), mse, 0) * usable + chance * np.maximum(size - usable, 0)) / size
+        mse = np.where(valid, score, np.inf)
         order = np.argsort(mse, axis=None)[: COARSE_CANDIDATES * 4]
         picks = []
         for idx in order:

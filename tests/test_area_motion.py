@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from area_mapping.motion import FixedBandDetector, Motion, Region, classify_motion
-from synthetic_world import load_bedroom_frames, make_world, window, with_sprite
+from synthetic_world import battle_frame, load_bedroom_frames, make_world, window, with_sprite
 
 
 @pytest.fixture(scope="module")
@@ -146,3 +146,41 @@ def test_real_pokemon_walking_steps_are_recovered_without_knowing_the_step_size(
     }
 
     assert shifts == {(16, 0), (-16, 0), (0, 16), (0, -16)}
+
+
+# --- Animated regions and independent motion -------------------------------
+
+def _with_water(world, phase):
+    """world with a band of animated 'water': a repeating tile pattern that
+    scrolls sideways by phase pixels, anchored to the world like real water."""
+    tile = make_world(height=8, width=8, seed=9)
+    out = world.copy()
+    out[232:256] = np.tile(np.roll(tile, phase, axis=1), (3, world.shape[1] // 8))
+    return out
+
+
+def test_shift_is_found_beside_an_animated_region(world):
+    """Animated tiles plus a sprite fixed on screen change many pixels that
+    say nothing about camera motion; the camera step must still be found."""
+    prev = with_sprite(window(_with_water(world, 0), 100, 100), 72, 56)
+    cur = with_sprite(window(_with_water(world, 2), 100, 116), 72, 56)
+
+    motion = classify_motion(prev, cur)
+
+    assert (motion.kind, motion.dx, motion.dy) == (Motion.SHIFT, 0, -16)
+
+
+def test_global_brightness_change_is_never_a_shift(world):
+    """A mid-fade palette step changes most pixels under every hypothesis."""
+    frame = window(world, 50, 50)
+    darker = (frame.astype(np.int16) * 2 // 3).astype(np.uint8)
+
+    assert classify_motion(frame, darker).kind != Motion.SHIFT
+
+
+def test_sprites_sliding_in_from_both_sides_are_mixed_not_a_shift():
+    """Covers AE3: a battle intro slides two sprites opposite ways over a
+    flat background; that is not a camera move."""
+    motion = classify_motion(battle_frame(slide=0), battle_frame(slide=48))
+
+    assert motion.kind == Motion.MIXED

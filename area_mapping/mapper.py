@@ -12,8 +12,11 @@ State machine (see the plan's High-Level Technical Design):
   new frame into it and counts newly known pixels.
 
 A break (door, fade, battle, full-screen menu) or an episode reset returns
-to Pending. Still frames and local changes never paint and never end a
-segment.
+to Pending. A MIXED frame also ends the segment and blocks promotion until
+the next break, because a scene where objects move independently (a battle
+screen) is not a place. Still frames and local changes never paint and
+never end a segment; at a still camera they only teach the current area
+which of its pixels change (animated tiles, moving sprites).
 """
 
 import logging
@@ -53,6 +56,9 @@ class AreaMapper:
         self._relocalize_tried = False
         self._displacement_x = 0
         self._displacement_y = 0
+        # Set by a MIXED frame: the scene is not a scrolling place (e.g. a
+        # battle screen), so nothing is promoted until the next BREAK.
+        self._no_promotion = False
         self._failed = False
 
     # -- public API -------------------------------------------------------
@@ -68,6 +74,7 @@ class AreaMapper:
     def start_segment(self):
         """Ends the current segment, e.g. because the episode was reset."""
         self._prev = None
+        self._no_promotion = False
         self._end_segment()
 
     def observe(self, frame):
@@ -116,12 +123,25 @@ class AreaMapper:
         region = self._bands.region
         motion = classify_motion(prev, frame, region)
         self._bands.observe(prev, frame, motion)
+        if motion.kind == Motion.LOCAL_CHANGE and self._area_id is not None:
+            # Animated tiles and moving sprites at a still camera: remember
+            # which map pixels change so matching can ignore them.
+            self.areas[self._area_id].note_changes(
+                self._x + region.left, self._y + region.top, region.crop(frame)
+            )
         if motion.kind in (Motion.STILL, Motion.LOCAL_CHANGE):
             return 0
+        if motion.kind == Motion.MIXED:
+            self._end_segment()
+            self._no_promotion = True
+            return 0
         if motion.kind == Motion.BREAK:
+            self._no_promotion = False
             self._end_segment()
             return 0
         if self._area_id is None:
+            if self._no_promotion:
+                return 0
             return self._pending_shift(prev, frame, motion, region)
         self._x -= motion.dx
         self._y -= motion.dy

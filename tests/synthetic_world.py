@@ -56,6 +56,27 @@ def walk(world, start, moves, shape=SCREEN_SHAPE):
     return frames, positions
 
 
+def _battle_sprite(seed):
+    """A 48x48 sprite: mostly white with dark detail, like a battle sprite."""
+    sprite = make_world(height=48, width=48, seed=seed).copy()
+    sprite[np.random.RandomState(seed).rand(48, 48) < 0.6] = 255
+    return sprite
+
+
+def battle_frame(slide=0, shake=0):
+    """
+    A battle-like screen: two sprites over a flat background that slide in
+    from opposite sides as slide grows, above a bordered text box. shake
+    translates the whole screen sideways, like a hit animation.
+    """
+    frame = np.full(SCREEN_SHAPE, 255, dtype=np.uint8)
+    frame[10:58, 100 - slide:148 - slide] = _battle_sprite(3)
+    frame[70:118, 10 + slide:58 + slide] = _battle_sprite(4)
+    frame[124:144, :] = 0
+    frame[126:142, 2:158] = 255
+    return np.roll(frame, shake, axis=1)
+
+
 def load_bedroom_frames():
     """
     1,500 consecutive real Pokemon Red frames (random walk through the
