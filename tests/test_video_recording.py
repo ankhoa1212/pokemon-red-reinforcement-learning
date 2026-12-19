@@ -248,6 +248,57 @@ def test_ctrl_c_while_waiting_on_a_slow_worker_still_closes_and_saves_video(tmp_
     assert len(decoded_frames(video_folder / "training-episode-0.mp4")) == 2
 
 
+class CrashingStepWrapper(gym.Wrapper):
+    def step(self, action):
+        raise RuntimeError("worker crashed mid-step")
+
+
+def _crashing_worker_in_subprocess():
+    """Runs inside a SubprocVecEnv worker process: a non-recording worker
+    whose step raises, which ends the worker process."""
+    settings = default_env_settings(Path(tempfile.mkdtemp()))
+    with patch("pokemon_red_env.PyBoy") as mock_pyboy_class:
+        mock_pyboy_class.return_value.screen.ndarray = make_frame(100)
+        return CrashingStepWrapper(create_env(settings, env_id=1, render_mode="rgb_array"))
+
+
+def test_worker_crash_mid_step_still_closes_and_raises_the_original_error(tmp_path):
+    """When a worker other than 0 crashes in step, SubprocVecEnv.step_wait
+    has already read worker 0's reply before it hits the dead worker's
+    EOFError. Closing must not wait for worker 0's reply a second time
+    (which would hang), the crash must still surface as the original
+    error, and worker 0's recorder must still write the unfinished episode."""
+    video_folder = tmp_path / "videos"
+    vec_env = SubprocVecEnv(
+        [
+            functools.partial(_recording_training_worker_in_subprocess, str(video_folder), 100),
+            _crashing_worker_in_subprocess,
+        ]
+    )
+
+    def hung(signum, frame):
+        raise TimeoutError("closing the training envs hung")
+
+    previous_alarm_handler = signal.signal(signal.SIGALRM, hung)
+    signal.alarm(10)
+    try:
+        vec_env.reset()
+        with pytest.raises(EOFError):
+            with closing_training_envs(vec_env):
+                vec_env.step(np.zeros(2, dtype=np.int64))
+        vec_env.processes[0].join(timeout=5)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous_alarm_handler)
+        for process in vec_env.processes:
+            process.terminate()
+
+    assert vec_env.processes[0].exitcode == 0
+    assert os.listdir(video_folder) == ["training-episode-0.mp4"]
+    # The reset frame plus the one step worker 0 finished before the crash.
+    assert len(decoded_frames(video_folder / "training-episode-0.mp4")) == 2
+
+
 def test_make_training_worker_keeps_ctrl_c_in_the_main_process(tmp_path):
     """Under the DummyVecEnv fallback workers are built in the main process,
     which must keep handling Ctrl+C."""

@@ -157,19 +157,26 @@ def closing_training_envs(environments):
     when training ends, raises, or is stopped with Ctrl+C (workers ignore
     SIGINT, see make_training_worker).
 
-    A Ctrl+C can land while SubprocVecEnv.step_wait has read only some of
-    the workers' step replies. SubprocVecEnv.close() would then wait for
-    every reply again and hang on a worker whose reply was already read,
-    so on KeyboardInterrupt the pending wait is dropped first: each worker
-    finishes its step, leaves its reply unread, and closes on 'close'.
+    Any exception, a Ctrl+C or a crashed worker's EOFError, can land while
+    SubprocVecEnv.step_wait has read only some of the workers' step
+    replies. SubprocVecEnv.close() would then wait for every reply again
+    and hang on a worker whose reply was already read, so on an exception
+    the pending wait is dropped first: each live worker finishes its step,
+    leaves its reply unread, and closes on 'close'. If closing fails too
+    (e.g. a crashed worker's pipe is broken), the original exception still
+    propagates, with the close failure attached as a note.
     """
     try:
         yield environments
-    except KeyboardInterrupt:
+    except BaseException as error:
         if isinstance(environments, SubprocVecEnv):
             environments.waiting = False
+        try:
+            environments.close()
+        except Exception as close_error:
+            error.add_note(f"Closing the training envs also failed: {close_error!r}")
         raise
-    finally:
+    else:
         environments.close()
 
 
