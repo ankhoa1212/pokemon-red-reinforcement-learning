@@ -3,9 +3,12 @@ import importlib.util
 import os
 import signal
 import tempfile
+import threading
+import time
 from pathlib import Path
 from unittest.mock import patch
 
+import gymnasium as gym
 import imageio_ffmpeg
 import numpy as np
 import pytest
@@ -13,7 +16,7 @@ from gymnasium.wrappers import RecordVideo
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 
 from conftest import REPO_ROOT, SCREEN_HEIGHT, SCREEN_WIDTH, default_env_settings, make_frame
-from main import create_env, training_env_fns
+from main import closing_training_envs, create_env, training_env_fns
 from pokemon_red_env import PokemonRedEnv
 
 
@@ -186,6 +189,63 @@ def test_ctrl_c_in_subproc_worker_still_saves_in_progress_video(tmp_path):
     assert os.listdir(video_folder) == ["training-episode-0.mp4"]
     # The reset frame plus the three steps taken before the interrupt.
     assert len(decoded_frames(video_folder / "training-episode-0.mp4")) == 4
+
+
+class SlowStepWrapper(gym.Wrapper):
+    def __init__(self, env, delay):
+        super().__init__(env)
+        self.delay = delay
+
+    def step(self, action):
+        time.sleep(self.delay)
+        return self.env.step(action)
+
+
+def _slow_worker_in_subprocess(delay):
+    """Runs inside a SubprocVecEnv worker process: a non-recording worker
+    whose every step takes `delay` seconds."""
+    settings = default_env_settings(Path(tempfile.mkdtemp()))
+    with patch("pokemon_red_env.PyBoy") as mock_pyboy_class:
+        mock_pyboy_class.return_value.screen.ndarray = make_frame(100)
+        return SlowStepWrapper(create_env(settings, env_id=1, render_mode="rgb_array"), delay)
+
+
+def test_ctrl_c_while_waiting_on_a_slow_worker_still_closes_and_saves_video(tmp_path):
+    """Ctrl+C can land in SubprocVecEnv.step_wait after worker 0's step
+    reply was read but while a slower worker is still stepping. Closing
+    must not wait for worker 0's reply a second time (which would hang),
+    and worker 0's recorder must still write the unfinished episode."""
+    video_folder = tmp_path / "videos"
+    vec_env = SubprocVecEnv(
+        [
+            functools.partial(_recording_training_worker_in_subprocess, str(video_folder), 100),
+            functools.partial(_slow_worker_in_subprocess, 2.0),
+        ]
+    )
+
+    def hung(signum, frame):
+        raise TimeoutError("closing the training envs hung")
+
+    previous_alarm_handler = signal.signal(signal.SIGALRM, hung)
+    signal.alarm(10)
+    interrupt = threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT))
+    try:
+        vec_env.reset()
+        with pytest.raises(KeyboardInterrupt):
+            with closing_training_envs(vec_env):
+                interrupt.start()
+                vec_env.step(np.zeros(2, dtype=np.int64))
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous_alarm_handler)
+        interrupt.cancel()
+        for process in vec_env.processes:
+            process.terminate()
+
+    assert vec_env.closed
+    assert os.listdir(video_folder) == ["training-episode-0.mp4"]
+    # The reset frame plus the one step worker 0 finished before the interrupt.
+    assert len(decoded_frames(video_folder / "training-episode-0.mp4")) == 2
 
 
 def test_make_training_worker_keeps_ctrl_c_in_the_main_process(tmp_path):

@@ -11,6 +11,7 @@ from stable_baselines3.common.callbacks import (
 from stable_baselines3.common.utils import set_random_seed
 from stable_baselines3.common.vec_env import SubprocVecEnv, DummyVecEnv
 from tensorboard_callback import TensorBoardCallback
+from contextlib import contextmanager
 from copy import deepcopy
 import multiprocessing
 import os
@@ -148,6 +149,30 @@ def training_env_fns(env_settings, num_envs, video_folder=None):
     ]
 
 
+@contextmanager
+def closing_training_envs(environments):
+    """
+    Closes the training VecEnv however the block inside exits, which also
+    makes worker 0's RecordVideo save an episode it is still recording
+    when training ends, raises, or is stopped with Ctrl+C (workers ignore
+    SIGINT, see make_training_worker).
+
+    A Ctrl+C can land while SubprocVecEnv.step_wait has read only some of
+    the workers' step replies. SubprocVecEnv.close() would then wait for
+    every reply again and hang on a worker whose reply was already read,
+    so on KeyboardInterrupt the pending wait is dropped first: each worker
+    finishes its step, leaves its reply unread, and closes on 'close'.
+    """
+    try:
+        yield environments
+    except KeyboardInterrupt:
+        if isinstance(environments, SubprocVecEnv):
+            environments.waiting = False
+        raise
+    finally:
+        environments.close()
+
+
 if __name__ == "__main__":
     episode_length = 10  # number of steps per episode
     run_id = f"{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4()}"  # unique run identifier with timestamp
@@ -235,7 +260,7 @@ if __name__ == "__main__":
         verbose=1,
         device="cpu",
     )  # initialize PPO model
-    try:
+    with closing_training_envs(environments):
         model.learn(
             total_timesteps=episode_length * NUM_CPU * 5,
             callback=callbacks,
@@ -243,8 +268,3 @@ if __name__ == "__main__":
             progress_bar=True,
         )
         model.save(os.path.join(MODEL_DIR, "trainer_ppo_model.zip"))
-    finally:
-        # Closing the workers also makes worker 0's RecordVideo save an episode
-        # still being recorded when training ends, learn/save raises, or it is
-        # stopped with Ctrl+C (workers ignore SIGINT, see make_training_worker).
-        environments.close()
