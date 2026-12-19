@@ -161,3 +161,94 @@ def test_compare_images_removed_from_image_checker():
 def test_env_has_no_memory_attribute(tmp_path):
     env = build_env(tmp_path)
     assert not hasattr(env, "memory")
+
+
+def test_env_creates_missing_nested_env_data_directory(tmp_path):
+    # A fresh checkout has no env_data/ (it is gitignored), while main.py
+    # points each run at env_data/<run_id>/, so construction must create
+    # every missing parent rather than fail with FileNotFoundError.
+    run_directory = tmp_path / "env_data" / "run_id"
+    env = build_env(tmp_path, env_data_directory=str(run_directory) + "/")
+
+    assert run_directory.is_dir()
+    assert Path(env.saved_info_directory).is_dir()
+
+
+# --- Area mapping integration ----------------------------------------------
+
+from synthetic_world import make_world, walk  # noqa: E402
+
+
+def _as_raw_screen(frame):
+    """PyBoy's screen.ndarray carries channels; _get_obs slices channel 0."""
+    return np.repeat(frame[:, :, None], 4, axis=2)
+
+
+def _walk_env(env, frames):
+    env.pyboy.screen.ndarray = _as_raw_screen(frames[0])
+    env.reset()
+    infos, rewards = [], []
+    for frame in frames[1:]:
+        env.pyboy.screen.ndarray = _as_raw_screen(frame)
+        _, reward, _, _, info = env.step(0)
+        infos.append(info)
+        rewards.append(reward)
+    return infos, rewards
+
+
+def test_step_info_reports_new_and_episode_territory(tmp_path):
+    env = build_env(tmp_path)
+    frames, _ = walk(make_world(seed=5), (0, 0), [(16, 0)] * 3)
+
+    infos, _ = _walk_env(env, frames)
+
+    assert [i["new_territory_px"] for i in infos] == [144 * 176, 144 * 16, 144 * 16]
+    assert infos[-1]["territory_px_episode"] == 144 * 208
+
+
+def test_reset_zeroes_episode_territory_but_keeps_the_maps(tmp_path):
+    env = build_env(tmp_path)
+    world = make_world(seed=5)
+    _walk_env(env, walk(world, (0, 0), [(16, 0)] * 3)[0])
+
+    infos, _ = _walk_env(env, walk(world, (0, 0), [(16, 0)] * 3)[0])
+
+    assert len(env.area_mapper.areas) == 1
+    assert [i["new_territory_px"] for i in infos] == [0, 0, 0]
+    assert infos[-1]["territory_px_episode"] == 0
+
+
+def test_area_mapping_failure_never_changes_reward(tmp_path):
+    frames, _ = walk(make_world(seed=6), (0, 0), [(16, 0)] * 4)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    healthy = build_env(tmp_path / "a")
+    broken = build_env(tmp_path / "b")
+
+    def boom(frame):
+        raise RuntimeError("mapping failure")
+
+    broken.area_mapper._observe = boom
+
+    _, healthy_rewards = _walk_env(healthy, frames)
+    broken_infos, broken_rewards = _walk_env(broken, frames)
+
+    assert healthy_rewards == broken_rewards
+    assert all(i["new_territory_px"] == 0 for i in broken_infos)
+
+
+def test_atlas_sync_methods_resolve_through_gym_make_wrapper(tmp_path):
+    from stable_baselines3.common.vec_env import DummyVecEnv
+
+    from area_mapping.global_atlas import AtlasUpdate
+    from main import create_env
+
+    settings = default_env_settings(tmp_path)
+    with patch("pokemon_red_env.PyBoy") as mock_pyboy_class:
+        mock_pyboy_class.return_value.screen.ndarray = make_frame(100)
+        vec_env = DummyVecEnv([lambda: create_env(settings)])
+    try:
+        assert vec_env.env_method("pop_atlas_patches") == [[]]
+        vec_env.env_method("apply_atlas_update", AtlasUpdate())
+    finally:
+        vec_env.close()
