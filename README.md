@@ -28,6 +28,11 @@ To run the program:
 ```
 python main.py
 ```
+To check area mapping against the game's own map ids (the harness reads them from RAM; the mapper never does):
+```
+python tools/evaluate_area_mapping.py --rom path/to/pokemon_red.gb --steps 6000 --out area_eval/
+```
+It prints false splits, merges, and per-step mapping cost, and saves the atlas and sample screenshots to the output directory.
 
 # Roadmap
 - [x] Create [Gymnasium](https://github.com/Farama-Foundation/Gymnasium) environment for reinforcement learning
