@@ -75,7 +75,7 @@ class PokemonRedEnv(Env):
         self._previous_fitness = 0
         self.output_shape = settings["output_shape"]
 
-        Path(self.env_data_directory).mkdir(exist_ok=True)
+        Path(self.env_data_directory).mkdir(parents=True, exist_ok=True)
         Path(self.saved_info_directory).mkdir(exist_ok=True)
 
         self.actions = [            

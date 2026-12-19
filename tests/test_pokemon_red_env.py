@@ -163,6 +163,17 @@ def test_env_has_no_memory_attribute(tmp_path):
     assert not hasattr(env, "memory")
 
 
+def test_env_creates_missing_nested_env_data_directory(tmp_path):
+    # A fresh checkout has no env_data/ (it is gitignored), while main.py
+    # points each run at env_data/<run_id>/, so construction must create
+    # every missing parent rather than fail with FileNotFoundError.
+    run_directory = tmp_path / "env_data" / "run_id"
+    env = build_env(tmp_path, env_data_directory=str(run_directory) + "/")
+
+    assert run_directory.is_dir()
+    assert Path(env.saved_info_directory).is_dir()
+
+
 # --- Area mapping integration ----------------------------------------------
 
 from synthetic_world import make_world, walk  # noqa: E402

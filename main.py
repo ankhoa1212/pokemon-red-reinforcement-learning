@@ -124,20 +124,26 @@ if __name__ == "__main__":
     # else:
     #     model = PPO("MultiInputPolicy", environments, n_steps=episode_length, batch_size=episode_length*NUM_CPU,tensorboard_log=LOG_DIRECTORY, verbose=1)  # initialize PPO model
 
-    model = PPO(
-        "MultiInputPolicy",
-        environments,
-        n_steps=episode_length,
-        batch_size=2,
-        n_epochs=1,
-        tensorboard_log=CHECKPOINT_DIR,
-        verbose=1,
-        device="cpu",
-    )  # initialize PPO model
-    model.learn(
-        total_timesteps=episode_length * NUM_CPU * 5,
-        callback=callbacks,
-        tb_log_name="trainer_ppo",
-        progress_bar=True,
-    )
-    model.save(os.path.join(MODEL_DIR, "trainer_ppo_model.zip"))
+    # Close the workers even if training fails: SDL2 workers ignore the
+    # SIGTERM multiprocessing sends at interpreter exit, so an unclosed
+    # SubprocVecEnv keeps the process from ever exiting.
+    try:
+        model = PPO(
+            "MultiInputPolicy",
+            environments,
+            n_steps=episode_length,
+            batch_size=2,
+            n_epochs=1,
+            tensorboard_log=CHECKPOINT_DIR,
+            verbose=1,
+            device="cpu",
+        )  # initialize PPO model
+        model.learn(
+            total_timesteps=episode_length * NUM_CPU * 5,
+            callback=callbacks,
+            tb_log_name="trainer_ppo",
+            progress_bar=True,
+        )
+        model.save(os.path.join(MODEL_DIR, "trainer_ppo_model.zip"))
+    finally:
+        environments.close()
