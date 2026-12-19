@@ -64,10 +64,6 @@ class AreaMapper:
     # -- public API -------------------------------------------------------
 
     @property
-    def region(self):
-        return self._bands.region if self._bands is not None else None
-
-    @property
     def current_area_id(self):
         return self._area_id
 

@@ -4,7 +4,7 @@ import pytest
 from area_mapping.atlas import AreaMap
 from area_mapping.global_atlas import GlobalAtlas
 from area_mapping.mapper import AreaMapper
-from synthetic_world import SCREEN_SHAPE, make_world, walk, window
+from synthetic_world import SCREEN_SHAPE, make_world, walk
 
 
 @pytest.fixture(scope="module")
@@ -67,6 +67,32 @@ def test_route_entered_from_two_sides_fuses_once_pieces_overlap(route):
     assert right_id in updates[1].aliases or left_id in updates[1].aliases
     survivor = next(iter(atlas.areas.values()))
     assert survivor.known_pixels == 144 * 960
+
+
+def test_areas_painted_below_a_hud_band_share_and_fuse(route):
+    """Workers paint only the screen minus learned HUD bands: with a 16-row
+    HUD removed and a camera that only scrolls horizontally, every patch is
+    128 rows tall, shorter than the screen. Such pieces still share one
+    area, and fuse once a bridging patch arrives."""
+    atlas = GlobalAtlas(SCREEN_SHAPE)
+    updates, stats = atlas.merge(
+        [[_patch(route, -1, 0, 320, y0=16)], [_patch(route, -1, 160, 480, y0=16, at=(1000, 50))]]
+    )
+    left_id = updates[0].renames[-1][0]
+    assert stats.areas_total == 1
+    assert updates[1].renames[-1] == (left_id, 160 - 1000, -50)
+
+    updates, stats = atlas.merge([[_patch(route, -1, 640, 960, y0=16)]])
+    right_id = updates[0].renames[-1][0]
+    assert stats.areas_total == 2
+
+    bridge = _patch(route, left_id, 480, 800, y0=16, at=(480, 0))
+    updates, stats = atlas.merge([[bridge]])
+
+    assert stats.areas_total == 1
+    assert stats.areas_fused == 1
+    assert right_id in updates[0].aliases or left_id in updates[0].aliases
+    assert next(iter(atlas.areas.values())).known_pixels == 128 * 960
 
 
 # --- Edge cases -----------------------------------------------------------
@@ -139,18 +165,3 @@ def test_workers_converge_on_the_global_atlas(route):
     frames, _ = walk(route, (160, 0), [(16, 0)] * 5)
     revealed = sum(mappers[0].observe(f) for f in frames[1:])
     assert revealed == 0
-
-
-def test_snapshot_update_rebuilds_the_atlas_in_a_fresh_mapper(route):
-    atlas = GlobalAtlas(SCREEN_SHAPE)
-    atlas.merge([[_patch(route, -1, 0, 320)]])
-    fresh = AreaMapper()
-
-    fresh.apply_update(atlas.snapshot_update())
-
-    assert {k: a.known_pixels for k, a in fresh.areas.items()} == {
-        k: a.known_pixels for k, a in atlas.areas.items()
-    }
-    assert np.array_equal(
-        fresh.areas[0].crop_patch(0, 0, 320, 144).pixels, window(route, 0, 0, (144, 320))
-    )

@@ -227,6 +227,10 @@ class TensorBoardCallback(BaseCallback):
         self._sync_atlas()
         self._log_atlas_image()
         self._save_atlas()
+        try:
+            self.logger.dump(self.num_timesteps)
+        except Exception:
+            logger.exception("Writing the final training logs failed")
         if self.writer:
             self.writer.close()
 

@@ -1,5 +1,5 @@
 import numpy as np
-from stable_baselines3.common.logger import Image
+from stable_baselines3.common.logger import Image, KVWriter, Logger
 from stable_baselines3.common.vec_env import DummyVecEnv
 
 from area_mapping.atlas import Patch
@@ -221,10 +221,25 @@ def test_atlas_sync_failure_is_contained(tmp_path):
         vec_env.close()
 
 
-def test_training_end_syncs_and_saves_final_atlas(tmp_path):
+class CapturingWriter(KVWriter):
+    """An SB3 output format that keeps every dump it is given."""
+
+    def __init__(self):
+        self.dumps = []
+
+    def write(self, key_values, key_excluded, step=0):
+        self.dumps.append((step, dict(key_values)))
+
+
+def test_training_end_syncs_saves_and_writes_final_atlas_logs(tmp_path):
+    """SB3 dumps its logger only inside the training loop, so the final
+    atlas metrics and image recorded at training end must be flushed by the
+    callback itself to reach TensorBoard."""
     vec_env = DummyVecEnv([AtlasStubEnv])
     try:
         callback = make_atlas_callback(vec_env, tmp_path, atlas_image_interval=100)
+        writer = CapturingWriter()
+        callback.model.logger = Logger(folder=None, output_formats=[writer])
         vec_env.env_method("queue", _full_patch(-1, seed=1), indices=[0])
 
         callback._on_training_end()
@@ -232,6 +247,10 @@ def test_training_end_syncs_and_saves_final_atlas(tmp_path):
         atlas_dir = tmp_path / "env_data" / "atlas"
         assert (atlas_dir / "atlas.png").exists()
         assert (atlas_dir / "area_0.png").exists()
-        assert callback.model.logger.recorded["env_stats/areas_total"] == 1
+        assert len(writer.dumps) == 1
+        _, written = writer.dumps[0]
+        assert written["env_stats/areas_total"] == 1
+        assert written["env_stats/territory_px_total"] == 144 * 160
+        assert isinstance(written["env_stats/atlas"], Image)
     finally:
         vec_env.close()

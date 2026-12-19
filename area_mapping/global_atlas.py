@@ -48,16 +48,22 @@ MAX_PROBE_WINDOWS = 16
 # A probe window needs at least this fraction of known pixels.
 MIN_PROBE_KNOWN = 0.9
 
+# A probe window must span at least this fraction of the screen along each
+# axis, so small windows cannot match by coincidence.
+MIN_PROBE_SIDE = 0.5
+
 
 def _probe_windows(patch, size):
     """
-    Screen-sized windows tiled across a patch, most-known first, as
-    (pixels, known, x_offset, y_offset) tuples. Used as locate templates to
-    find where a region overlaps another area.
+    Windows tiled across a patch, most-known first, as (pixels, known,
+    x_offset, y_offset) tuples. Used as locate templates to find where a
+    region overlaps another area. Windows are screen-sized, or as large as
+    the patch along an axis where it is smaller than the screen: workers
+    paint only the screen minus any learned HUD bands.
     """
-    fh, fw = size
     ph, pw = patch.known.shape
-    if ph < fh or pw < fw:
+    fh, fw = min(size[0], ph), min(size[1], pw)
+    if fh < MIN_PROBE_SIDE * size[0] or fw < MIN_PROBE_SIDE * size[1]:
         return []
     ys = sorted(set(list(range(0, ph - fh + 1, fh)) + [ph - fh]))
     xs = sorted(set(list(range(0, pw - fw + 1, fw)) + [pw - fw]))
@@ -150,11 +156,6 @@ class GlobalAtlas:
             for worker_renames in renames
         ]
         return updates, stats
-
-    def snapshot_update(self):
-        """An update that gives a fresh worker the whole atlas."""
-        patches = [p for p in (a.full_patch() for a in self.areas.values()) if p is not None]
-        return AtlasUpdate(patches=patches)
 
     # -- internals --------------------------------------------------------
 
