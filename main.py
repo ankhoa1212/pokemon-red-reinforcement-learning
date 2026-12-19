@@ -49,6 +49,10 @@ STITCH_SYNC_INTERVAL = 10
 # max_steps.
 TRAINING_VIDEO_EPISODE_INTERVAL = 10
 
+# How long closing the training envs after a failure waits for each worker
+# to exit, which includes worker 0's RecordVideo encoding its last episode.
+WORKER_CLOSE_TIMEOUT_SECONDS = 120
+
 
 def create_env(
     env_settings,
@@ -149,30 +153,49 @@ def training_env_fns(env_settings, num_envs, video_folder=None):
     ]
 
 
+def close_training_envs_after_failure(environments):
+    """
+    Closes the training VecEnv after the training block raised, delivering
+    'close' to every worker that is still alive and waiting for them to
+    exit, so a surviving worker 0's RecordVideo writes the episode it was
+    recording before the interpreter exits and kills daemonic workers.
+
+    SubprocVecEnv.close() is not used here: the exception (a Ctrl+C or a
+    crashed worker's EOFError) can land while step_wait has read only some
+    of the workers' step replies, and close() would wait for every reply
+    again and hang on a worker whose reply was already read. It also stops
+    at the first dead worker's broken pipe without joining the others.
+    Each live worker instead finishes its step, leaves its reply unread,
+    and closes on 'close'.
+    """
+    if not isinstance(environments, SubprocVecEnv):
+        environments.close()
+        return
+    for remote in environments.remotes:
+        try:
+            remote.send(("close", None))
+        except ConnectionError:
+            pass
+    for process in environments.processes:
+        process.join(timeout=WORKER_CLOSE_TIMEOUT_SECONDS)
+    environments.closed = True
+
+
 @contextmanager
 def closing_training_envs(environments):
     """
     Closes the training VecEnv however the block inside exits, which also
     makes worker 0's RecordVideo save an episode it is still recording
     when training ends, raises, or is stopped with Ctrl+C (workers ignore
-    SIGINT, see make_training_worker).
-
-    Any exception, a Ctrl+C or a crashed worker's EOFError, can land while
-    SubprocVecEnv.step_wait has read only some of the workers' step
-    replies. SubprocVecEnv.close() would then wait for every reply again
-    and hang on a worker whose reply was already read, so on an exception
-    the pending wait is dropped first: each live worker finishes its step,
-    leaves its reply unread, and closes on 'close'. If closing fails too
-    (e.g. a crashed worker's pipe is broken), the original exception still
-    propagates, with the close failure attached as a note.
+    SIGINT, see make_training_worker). If closing after a failure fails
+    too, the original exception still propagates, with the close failure
+    attached as a note.
     """
     try:
         yield environments
     except BaseException as error:
-        if isinstance(environments, SubprocVecEnv):
-            environments.waiting = False
         try:
-            environments.close()
+            close_training_envs_after_failure(environments)
         except Exception as close_error:
             error.add_note(f"Closing the training envs also failed: {close_error!r}")
         raise

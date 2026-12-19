@@ -267,7 +267,8 @@ def test_worker_crash_mid_step_still_closes_and_raises_the_original_error(tmp_pa
     has already read worker 0's reply before it hits the dead worker's
     EOFError. Closing must not wait for worker 0's reply a second time
     (which would hang), the crash must still surface as the original
-    error, and worker 0's recorder must still write the unfinished episode."""
+    error, and closing must wait for worker 0 to exit so its recorder has
+    written the unfinished episode before the interpreter would kill it."""
     video_folder = tmp_path / "videos"
     vec_env = SubprocVecEnv(
         [
@@ -286,14 +287,15 @@ def test_worker_crash_mid_step_still_closes_and_raises_the_original_error(tmp_pa
         with pytest.raises(EOFError):
             with closing_training_envs(vec_env):
                 vec_env.step(np.zeros(2, dtype=np.int64))
-        vec_env.processes[0].join(timeout=5)
+        worker_zero_exitcode = vec_env.processes[0].exitcode
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous_alarm_handler)
         for process in vec_env.processes:
             process.terminate()
 
-    assert vec_env.processes[0].exitcode == 0
+    assert worker_zero_exitcode == 0
+    assert vec_env.closed
     assert os.listdir(video_folder) == ["training-episode-0.mp4"]
     # The reset frame plus the one step worker 0 finished before the crash.
     assert len(decoded_frames(video_folder / "training-episode-0.mp4")) == 2
