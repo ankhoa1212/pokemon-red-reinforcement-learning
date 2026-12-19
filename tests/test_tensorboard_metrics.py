@@ -19,10 +19,14 @@ class StubLogger:
         self.recorded = {}
         self.image_calls = []
 
-    def record(self, key, value):
-        self.recorded[key] = value
+    def record(self, key, value, exclude=None):
+        # Mirrors SB3's real writers: stdout and log raise on images unless
+        # excluded, which a stub that accepts anything would hide.
         if isinstance(value, Image):
+            excluded = set(exclude or ())
+            assert {"stdout", "log"} <= excluded, "images must exclude stdout and log"
             self.image_calls.append((key, value))
+        self.recorded[key] = value
 
 
 class StubModel:

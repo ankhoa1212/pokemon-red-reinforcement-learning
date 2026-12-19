@@ -285,7 +285,11 @@ class TensorBoardCallback(BaseCallback):
             logger.exception("Rendering the area atlas failed; skipping this image")
             return
         if grid is not None:
-            self.logger.record("env_stats/atlas", Image(fit_for_logging(grid), "HW"))
+            # SB3's stdout and log writers cannot render images and raise
+            # if asked to; TensorBoard is the only destination.
+            self.logger.record(
+                "env_stats/atlas", Image(fit_for_logging(grid), "HW"), exclude=("stdout", "log")
+            )
 
     def _save_atlas(self) -> None:
         if self.global_atlas is None or self.env_data_directory is None:
