@@ -27,8 +27,6 @@ ENV_DATA_DIR = "env_data/"  # directory to save environment data
 VIDEO_DIR = "videos/"  # directory to save recorded agent videos
 
 SCREENSHOT_FILENAME = "screenshot.png"  # screenshot filename
-MASTER_MAP_FILENAME = "master_map.png"  # master map filename
-MASTER_MAP_BACKUP_FILENAME = "master_map.prev.png"  # one-shot master map backup filename
 
 NUM_CPU = os.cpu_count() if os.cpu_count() is not None else 1
 
@@ -36,10 +34,10 @@ NUM_CPU = os.cpu_count() if os.cpu_count() is not None else 1
 # and tunable independently of PPO's n_steps (see TensorBoardCallback).
 SYNC_INTERVAL = 1
 
-# How many rollouts to wait between master-map stitching syncs. Kept
-# independent of SYNC_INTERVAL -- cv2.Stitcher costs meaningfully more per
-# call than the visit-count merge (see TensorBoardCallback).
-STITCH_SYNC_INTERVAL = 10
+# How many rollouts to wait between logging an image of the area atlas.
+# Rendering every area costs more than the per-sync patch merge (see
+# TensorBoardCallback).
+ATLAS_IMAGE_INTERVAL = 10
 
 # Training records every Nth episode of worker 0 only (one mp4 per recorded
 # episode under VIDEO_DIR/<run_id>/), so the other workers never render
@@ -255,13 +253,8 @@ if __name__ == "__main__":
                 CHECKPOINT_DIR,
                 verbose=1,
                 sync_interval=SYNC_INTERVAL,
-                stitch_sync_interval=STITCH_SYNC_INTERVAL,
-                master_map_path=os.path.join(IMAGE_DIR, MASTER_MAP_FILENAME),
-                master_map_backup_path=os.path.join(
-                    IMAGE_DIR, MASTER_MAP_BACKUP_FILENAME
-                ),
+                atlas_image_interval=ATLAS_IMAGE_INTERVAL,
                 env_data_directory=env_settings["env_data_directory"],
-                image_directory=IMAGE_DIR,
             ),
         ]
     )
@@ -280,17 +273,21 @@ if __name__ == "__main__":
     # else:
     #     model = PPO("MultiInputPolicy", environments, n_steps=episode_length, batch_size=episode_length*NUM_CPU,tensorboard_log=LOG_DIRECTORY, verbose=1)  # initialize PPO model
 
-    model = PPO(
-        "MultiInputPolicy",
-        environments,
-        n_steps=episode_length,
-        batch_size=2,
-        n_epochs=1,
-        tensorboard_log=CHECKPOINT_DIR,
-        verbose=1,
-        device="cpu",
-    )  # initialize PPO model
+    # Close the workers however training exits, including PPO construction
+    # failing: SDL2 workers ignore the SIGTERM multiprocessing sends at
+    # interpreter exit, so an unclosed SubprocVecEnv keeps the process from
+    # ever exiting.
     with closing_training_envs(environments):
+        model = PPO(
+            "MultiInputPolicy",
+            environments,
+            n_steps=episode_length,
+            batch_size=2,
+            n_epochs=1,
+            tensorboard_log=CHECKPOINT_DIR,
+            verbose=1,
+            device="cpu",
+        )  # initialize PPO model
         model.learn(
             total_timesteps=episode_length * NUM_CPU * 5,
             callback=callbacks,

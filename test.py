@@ -18,15 +18,13 @@ MODEL_DIR = 'models/'             # directory to save models
 ENV_DATA_DIR = 'env_data/'        # directory to save environment data
 
 SCREENSHOT_FILENAME = 'screenshot.png'  # screenshot filename
-MASTER_MAP_FILENAME = 'master_map.png'  # master map filename
-MASTER_MAP_BACKUP_FILENAME = 'master_map.prev.png'  # one-shot master map backup filename
 
 num_cpu = 1  # Number of CPU cores to use, set to 1 for testing
 
-# How many rollouts to wait between master-map stitching syncs. Kept
-# independent of PPO's n_steps -- cv2.Stitcher costs meaningfully more per
-# call than the visit-count merge (see TensorBoardCallback).
-STITCH_SYNC_INTERVAL = 10
+# How many rollouts to wait between logging an image of the area atlas.
+# Rendering every area costs more than the per-sync patch merge (see
+# TensorBoardCallback).
+ATLAS_IMAGE_INTERVAL = 10
 
 class RunMode(Enum):
     MANUAL = 1
@@ -116,13 +114,8 @@ def test(episode_length: int, run_mode=RunMode.MANUAL, debug=False,
                 TensorBoardCallback(
                     CHECKPOINT_DIR,
                     verbose=1,
-                    stitch_sync_interval=STITCH_SYNC_INTERVAL,
-                    master_map_path=os.path.join(IMAGE_DIR, MASTER_MAP_FILENAME),
-                    master_map_backup_path=os.path.join(
-                        IMAGE_DIR, MASTER_MAP_BACKUP_FILENAME
-                    ),
+                    atlas_image_interval=ATLAS_IMAGE_INTERVAL,
                     env_data_directory=env_settings["env_data_directory"],
-                    image_directory=IMAGE_DIR,
                 ),
             ]
         )

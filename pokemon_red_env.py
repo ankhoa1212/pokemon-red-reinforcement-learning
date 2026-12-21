@@ -6,6 +6,7 @@ from pyboy import PyBoy
 from pyboy.utils import WindowEvent
 from PIL import Image
 from image_checker import DOWNSAMPLE_SIZE, QUANTIZATION_LEVELS, hash_screen_state
+from area_mapping.mapper import AreaMapper
 import uuid
 import pandas as pd
 from pathlib import Path
@@ -19,10 +20,6 @@ def worker_data_directory(env_data_directory, worker_id):
     """
     Builds the per-worker root directory every PokemonRedEnv instance saves
     its own trainer_info/screenshots under, keyed by worker_id.
-
-    Shared with tensorboard_callback.collect_new_screenshots (which passes
-    "*" as worker_id to glob across every worker), so the two
-    path-construction sites can't silently drift apart.
 
     env_data_directory is normalized to end with exactly one "/" before
     worker_id is appended: every real caller already passes a trailing
@@ -83,6 +80,12 @@ class PokemonRedEnv(Env):
         # tensorboard_callback.sync_visit_counts). Cleared by
         # pop_visit_count_delta() each time this worker's delta is pulled.
         self._visit_count_delta = Counter()
+        # Pixel-only area mapping (see area_mapping/). Lives for the whole
+        # run, across episode resets, so territory is never re-earned by
+        # simply starting a new episode. Purely observational: nothing it
+        # computes feeds into reward, termination, or observations.
+        self.area_mapper = AreaMapper()
+        self._territory_px_episode = 0
         self.info = []
         self._fitness = 0
         self._previous_fitness = 0
@@ -127,6 +130,8 @@ class PokemonRedEnv(Env):
             self.do_action(action)
         reward=self.calculate_fitness()
         observation=self._get_obs()
+        new_territory_px = self.area_mapper.observe(observation["screen"])
+        self._territory_px_episode += new_territory_px
         self.steps += 1
         if self.debug:
             print(f"Step: {self.steps}/{self.max_steps}, Fitness: {self._fitness}, Reward: {reward}, Id: {self.id}")
@@ -136,6 +141,12 @@ class PokemonRedEnv(Env):
             "reward": deepcopy(reward),
             "action": deepcopy(int(action)) if action is not None else None,
             "last_actions": deepcopy(self.last_actions),
+            # Screen pixels this step revealed that were not yet in this
+            # worker's area maps or its latest copy of the global atlas.
+            "new_territory_px": new_territory_px,
+            # Running total for the episode, so the callback's final-step
+            # aggregation (calculate_values) logs a meaningful episode value.
+            "territory_px_episode": self._territory_px_episode,
         }
         self.info.append(info)
 
@@ -203,8 +214,14 @@ class PokemonRedEnv(Env):
         self.last_actions = np.zeros((self.frames_to_track,), dtype=np.uint8)
         self.info = []
         self.steps = 0
+        self._territory_px_episode = 0
 
-        return self._get_obs(), {}
+        observation = self._get_obs()
+        # Loading the start state jumps the screen, so the new episode
+        # begins a fresh mapping segment from its first frame.
+        self.area_mapper.start_segment()
+        self.area_mapper.observe(observation["screen"])
+        return observation, {}
 
     def pop_visit_count_delta(self):
         """
@@ -244,6 +261,24 @@ class PokemonRedEnv(Env):
                 table.
         """
         self.visit_counts = counts
+
+    def pop_atlas_patches(self):
+        """
+        Returns this worker's area-map patches painted since the last call.
+
+        The "pull" half of the cross-worker atlas sync (see
+        tensorboard_callback.sync_atlas), called via VecEnv.env_method
+        like pop_visit_count_delta.
+        """
+        return self.area_mapper.pop_patches()
+
+    def apply_atlas_update(self, update):
+        """
+        Adopts the merged global atlas: global area ids, fusions, and other
+        workers' territory. The "push" half of the atlas sync, called via
+        VecEnv.env_method like set_visit_counts.
+        """
+        self.area_mapper.apply_update(update)
 
     def render(self):
         """
