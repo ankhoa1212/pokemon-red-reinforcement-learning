@@ -6,6 +6,7 @@ from pyboy import PyBoy
 from pyboy.utils import WindowEvent
 from PIL import Image
 from image_checker import DOWNSAMPLE_SIZE, QUANTIZATION_LEVELS, hash_screen_state
+from area_mapping.mapper import AreaMapper
 import uuid
 import pandas as pd
 from pathlib import Path
@@ -19,10 +20,6 @@ def worker_data_directory(env_data_directory, worker_id):
     """
     Builds the per-worker root directory every PokemonRedEnv instance saves
     its own trainer_info/screenshots under, keyed by worker_id.
-
-    Shared with tensorboard_callback.collect_new_screenshots (which passes
-    "*" as worker_id to glob across every worker), so the two
-    path-construction sites can't silently drift apart.
 
     env_data_directory is normalized to end with exactly one "/" before
     worker_id is appended: every real caller already passes a trailing
@@ -43,8 +40,24 @@ def worker_data_directory(env_data_directory, worker_id):
 
 class PokemonRedEnv(Env):
 
-    def __init__(self, settings=None):
+    # "rgb_array" is the mode Gymnasium's RecordVideo wrapper needs (see
+    # render()). Live viewing is not a Gymnasium render mode here: it is
+    # PyBoy's own window, toggled by settings["view"].
+    #
+    # render_fps only sets the playback speed of recorded videos, which
+    # capture one frame per agent step. Each step advances the emulator
+    # settings["frame_rate"] ticks (24 by default, i.e. 0.4s of game time
+    # at the Game Boy's ~60Hz), so 15 fps plays back at ~6x real time.
+    metadata = {"render_modes": ["rgb_array"], "render_fps": 15}
+
+    def __init__(self, settings=None, render_mode=None):
         super().__init__()
+        if render_mode is not None and render_mode not in self.metadata["render_modes"]:
+            raise ValueError(
+                f"Unsupported render_mode {render_mode!r}; "
+                f"expected None or one of {self.metadata['render_modes']}"
+            )
+        self.render_mode = render_mode
         self.id = uuid.uuid4()
         self.game_path = settings["game_path"]
         self.start_state_path = settings["start_state_path"]
@@ -67,12 +80,18 @@ class PokemonRedEnv(Env):
         # tensorboard_callback.sync_visit_counts). Cleared by
         # pop_visit_count_delta() each time this worker's delta is pulled.
         self._visit_count_delta = Counter()
+        # Pixel-only area mapping (see area_mapping/). Lives for the whole
+        # run, across episode resets, so territory is never re-earned by
+        # simply starting a new episode. Purely observational: nothing it
+        # computes feeds into reward, termination, or observations.
+        self.area_mapper = AreaMapper()
+        self._territory_px_episode = 0
         self.info = []
         self._fitness = 0
         self._previous_fitness = 0
         self.output_shape = settings["output_shape"]
 
-        Path(self.env_data_directory).mkdir(exist_ok=True)
+        Path(self.env_data_directory).mkdir(parents=True, exist_ok=True)
         Path(self.saved_info_directory).mkdir(exist_ok=True)
 
         self.actions = [            
@@ -111,6 +130,8 @@ class PokemonRedEnv(Env):
             self.do_action(action)
         reward=self.calculate_fitness()
         observation=self._get_obs()
+        new_territory_px = self.area_mapper.observe(observation["screen"])
+        self._territory_px_episode += new_territory_px
         self.steps += 1
         if self.debug:
             print(f"Step: {self.steps}/{self.max_steps}, Fitness: {self._fitness}, Reward: {reward}, Id: {self.id}")
@@ -120,6 +141,12 @@ class PokemonRedEnv(Env):
             "reward": deepcopy(reward),
             "action": deepcopy(int(action)) if action is not None else None,
             "last_actions": deepcopy(self.last_actions),
+            # Screen pixels this step revealed that were not yet in this
+            # worker's area maps or its latest copy of the global atlas.
+            "new_territory_px": new_territory_px,
+            # Running total for the episode, so the callback's final-step
+            # aggregation (calculate_values) logs a meaningful episode value.
+            "territory_px_episode": self._territory_px_episode,
         }
         self.info.append(info)
 
@@ -187,8 +214,14 @@ class PokemonRedEnv(Env):
         self.last_actions = np.zeros((self.frames_to_track,), dtype=np.uint8)
         self.info = []
         self.steps = 0
+        self._territory_px_episode = 0
 
-        return self._get_obs(), {}
+        observation = self._get_obs()
+        # Loading the start state jumps the screen, so the new episode
+        # begins a fresh mapping segment from its first frame.
+        self.area_mapper.start_segment()
+        self.area_mapper.observe(observation["screen"])
+        return observation, {}
 
     def pop_visit_count_delta(self):
         """
@@ -229,8 +262,38 @@ class PokemonRedEnv(Env):
         """
         self.visit_counts = counts
 
+    def pop_atlas_patches(self):
+        """
+        Returns this worker's area-map patches painted since the last call.
+
+        The "pull" half of the cross-worker atlas sync (see
+        tensorboard_callback.sync_atlas), called via VecEnv.env_method
+        like pop_visit_count_delta.
+        """
+        return self.area_mapper.pop_patches()
+
+    def apply_atlas_update(self, update):
+        """
+        Adopts the merged global atlas: global area ids, fusions, and other
+        workers' territory. The "push" half of the atlas sync, called via
+        VecEnv.env_method like set_visit_counts.
+        """
+        self.area_mapper.apply_update(update)
+
     def render(self):
-        return self.pyboy.screen.image
+        """
+        Returns the current screen as an (rows, cols, 3) uint8 RGB array
+        when render_mode is "rgb_array", and None otherwise (the Gymnasium
+        convention for an environment created without a render mode).
+
+        The frame is a copy: pyboy.screen.ndarray is a view of the
+        emulator's live screen buffer, so returning it (or a slice of it)
+        directly would make every frame a recorder collected end up
+        showing whatever the screen displays last.
+        """
+        if self.render_mode != "rgb_array":
+            return None
+        return self.pyboy.screen.ndarray[:, :, :3].copy()
 
     def close(self):
         self.pyboy.stop()

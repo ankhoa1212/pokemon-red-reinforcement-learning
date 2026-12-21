@@ -10,14 +10,17 @@ from tensorboard_callback import merge_visit_count_deltas, sync_visit_counts
 
 class StubCountEnv(gym.Env):
     """
-    Minimal gymnasium.Env stub exposing only what the cross-worker
-    visit-count sync machinery needs: a settable `visit_counts` table and
-    the `pop_visit_count_delta` hook PokemonRedEnv also implements. No
+    Minimal gymnasium.Env stub exposing only what the cross-worker sync
+    machinery needs: a settable `visit_counts` table, the
+    `pop_visit_count_delta` hook PokemonRedEnv also implements, and no-op
+    area-atlas sync hooks (this stub never paints any territory). No
     PyBoy/ROM dependency, so this is cheap to run under both DummyVecEnv
     (in-process) and SubprocVecEnv (real separate processes).
     """
 
-    observation_space = spaces.Box(low=0, high=1, shape=(1,), dtype=np.float32)
+    observation_space = spaces.Dict(
+        {"screen": spaces.Box(low=0, high=255, shape=(144, 160), dtype=np.uint8)}
+    )
     action_space = spaces.Discrete(1)
 
     def __init__(self):
@@ -39,12 +42,21 @@ class StubCountEnv(gym.Env):
     def set_visit_counts(self, counts):
         self.visit_counts = counts
 
+    def pop_atlas_patches(self):
+        return []
+
+    def apply_atlas_update(self, update):
+        pass
+
+    def _obs(self):
+        return {"screen": np.zeros((144, 160), dtype=np.uint8)}
+
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
-        return np.zeros(1, dtype=np.float32), {}
+        return self._obs(), {}
 
     def step(self, action):
-        return np.zeros(1, dtype=np.float32), 0.0, False, False, {}
+        return self._obs(), 0.0, False, False, {}
 
 
 def make_stub_env():

@@ -1,11 +1,16 @@
-pyboy
+# the save states in start_states/ load in PyBoy 2.6.1; 2.7.0 and later reject them
+pyboy==2.6.1
 pillow
 opencv-python
 gymnasium
 stable-baselines3
+# pokemon_red_env saves step info with pandas (stable-baselines3 no longer pulls it in)
+pandas
 # below are for visualization
 tqdm
 rich
+# below are for saving videos of agent runs
+moviepy
 # below are for logging with tensorboard
 tensorboard
 # below are for testing
