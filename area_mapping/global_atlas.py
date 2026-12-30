@@ -105,7 +105,7 @@ class GlobalAtlas:
 
         Args:
             worker_patches: one list of Patch per worker, as returned by
-                AreaMapper.pop_patches. Patches with negative area ids are
+                AreaMapper.pending_patches. Patches with negative area ids are
                 worker-local areas not yet known globally.
 
         Returns:

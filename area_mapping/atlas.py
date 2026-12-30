@@ -131,9 +131,13 @@ class AreaMap:
         # Canvas index of world (0, 0).
         self.origin_x = 0
         self.origin_y = 0
-        # Dirty rectangle in world coordinates since the last pop_patch,
+        # Dirty rectangle in world coordinates since the last mark_synced,
         # as [x0, y0, x1, y1) or None.
         self._dirty = None
+        # Counts every change to the dirty region, including paints that
+        # fall inside it, so a sync can tell whether anything was painted
+        # after it took its patch (see mark_synced).
+        self.dirty_version = 0
 
     # -- geometry ---------------------------------------------------------
 
@@ -175,6 +179,7 @@ class AreaMap:
         self.origin_y += top
 
     def _mark_dirty(self, x0, y0, x1, y1):
+        self.dirty_version += 1
         if self._dirty is None:
             self._dirty = [x0, y0, x1, y1]
         else:
@@ -249,16 +254,34 @@ class AreaMap:
             patch.x + dx, patch.y + dy, patch.pixels, patch.known, mark_dirty, patch.volatile
         )
 
+    def pending_patch(self):
+        """
+        Returns a Patch covering everything painted since the last
+        mark_synced, or None. Leaves the dirty rectangle in place, so the
+        same territory is offered again until it is marked synced.
+        """
+        if self._dirty is None:
+            return None
+        return self.crop_patch(*self._dirty)
+
+    def mark_synced(self, version=None):
+        """
+        Clears the dirty rectangle: everything painted so far is synced.
+        With a version (dirty_version when the synced patch was taken), it
+        is cleared only if nothing was painted since, so later painting is
+        never marked synced along with it.
+        """
+        if version is None or version == self.dirty_version:
+            self._dirty = None
+
     def pop_patch(self):
         """
         Returns a Patch covering everything painted since the last call, or
         None, and clears the dirty rectangle.
         """
-        if self._dirty is None:
-            return None
-        x0, y0, x1, y1 = self._dirty
-        self._dirty = None
-        return self.crop_patch(x0, y0, x1, y1)
+        patch = self.pending_patch()
+        self.mark_synced()
+        return patch
 
     def crop_patch(self, x0, y0, x1, y1):
         self._ensure(x0, y0, x1, y1)

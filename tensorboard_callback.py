@@ -104,13 +104,17 @@ def sync_atlas(vec_env, global_atlas):
     """
     Runs one pull/merge/push round of the cross-worker area atlas sync.
 
-    Pulls every worker's area-map patches painted since the last sync
-    (PokemonRedEnv.pop_atlas_patches), merges them into global_atlas
+    Pulls every worker's area-map patches not yet synced
+    (PokemonRedEnv.pending_atlas_patches), merges them into global_atlas
     (assigning global area ids and fusing areas that turn out to be one
     place), and pushes each worker its own AtlasUpdate
     (PokemonRedEnv.apply_atlas_update) so every worker's maps converge on
     the shared atlas. Mirrors sync_visit_counts: when no worker painted
     anything, the push is skipped entirely.
+
+    A worker marks its patches synced only when its update arrives, so if
+    the merge raises, every worker offers the same territory (plus anything
+    newer) again at the next sync instead of losing it.
 
     Each worker receives its update through its own env_method call, so
     under DummyVecEnv no two workers are handed the same mutable object;
@@ -125,7 +129,7 @@ def sync_atlas(vec_env, global_atlas):
     Returns:
         The merge's MergeStats.
     """
-    worker_patches = vec_env.env_method("pop_atlas_patches")
+    worker_patches = vec_env.env_method("pending_atlas_patches")
     updates, stats = global_atlas.merge(worker_patches)
     if any(worker_patches):
         for i in range(vec_env.num_envs):

@@ -248,7 +248,7 @@ def test_atlas_sync_methods_resolve_through_gym_make_wrapper(tmp_path):
         mock_pyboy_class.return_value.screen.ndarray = make_frame(100)
         vec_env = DummyVecEnv([lambda: create_env(settings)])
     try:
-        assert vec_env.env_method("pop_atlas_patches") == [[]]
+        assert vec_env.env_method("pending_atlas_patches") == [[]]
         vec_env.env_method("apply_atlas_update", AtlasUpdate())
     finally:
         vec_env.close()

@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 import area_mapping.mapper as mapper_module
+from area_mapping.global_atlas import AtlasUpdate
 from area_mapping.mapper import AreaMapper
 from synthetic_world import (
     battle_frame,
@@ -211,15 +212,36 @@ def test_internal_failure_is_contained(town, monkeypatch):
 
 # --- Sync -----------------------------------------------------------------
 
-def test_pop_patches_returns_painted_region_once(town):
+def test_pending_patches_repeat_until_an_update_marks_them_synced(town):
     mapper = AreaMapper()
     _feed(mapper, walk(town, (0, 0), [EAST] * 3)[0])
 
-    patches = mapper.pop_patches()
+    patches = mapper.pending_patches()
 
     assert len(patches) == 1
     assert patches[0].known.sum() == 144 * (160 + 48)
-    assert mapper.pop_patches() == []
+    # Not yet acknowledged (e.g. the merge failed): offered again.
+    again = mapper.pending_patches()
+    assert len(again) == 1
+    assert again[0].known.sum() == patches[0].known.sum()
+
+    mapper.apply_update(AtlasUpdate())
+
+    assert mapper.pending_patches() == []
+
+
+def test_territory_painted_after_the_offer_is_still_sent(town):
+    mapper = AreaMapper()
+    _feed(mapper, walk(town, (0, 0), [EAST] * 3)[0])
+    mapper.pending_patches()
+    # The worker keeps exploring before the update for that offer arrives.
+    _feed(mapper, walk(town, (48, 0), [EAST] * 3)[0])
+
+    mapper.apply_update(AtlasUpdate())
+
+    patches = mapper.pending_patches()
+    assert len(patches) == 1
+    assert patches[0].known.sum() == 144 * (160 + 96)
 
 
 # --- Real frames ----------------------------------------------------------

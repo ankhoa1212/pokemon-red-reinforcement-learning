@@ -42,7 +42,7 @@ class StubCountEnv(gym.Env):
     def set_visit_counts(self, counts):
         self.visit_counts = counts
 
-    def pop_atlas_patches(self):
+    def pending_atlas_patches(self):
         return []
 
     def apply_atlas_update(self, update):

@@ -145,7 +145,7 @@ class Evaluator:
         return info
 
     def sync(self):
-        updates, stats = self.atlas.merge([self.env.pop_atlas_patches()])
+        updates, stats = self.atlas.merge([self.env.pending_atlas_patches()])
         update = updates[0]
         for local_id, (global_id, _, _) in update.renames.items():
             self.ids.union(local_id, global_id)
