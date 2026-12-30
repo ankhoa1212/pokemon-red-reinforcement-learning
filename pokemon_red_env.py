@@ -262,15 +262,17 @@ class PokemonRedEnv(Env):
         """
         self.visit_counts = counts
 
-    def pop_atlas_patches(self):
+    def pending_atlas_patches(self):
         """
-        Returns this worker's area-map patches painted since the last call.
+        Returns this worker's area-map patches not yet synced.
 
         The "pull" half of the cross-worker atlas sync (see
         tensorboard_callback.sync_atlas), called via VecEnv.env_method
-        like pop_visit_count_delta.
+        like pop_visit_count_delta. Unlike that delta, the patches stay
+        pending until apply_atlas_update delivers the update merged from
+        them, so a merge that fails loses nothing.
         """
-        return self.area_mapper.pop_patches()
+        return self.area_mapper.pending_patches()
 
     def apply_atlas_update(self, update):
         """

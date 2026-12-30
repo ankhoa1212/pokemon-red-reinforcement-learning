@@ -3,6 +3,9 @@ from stable_baselines3.common.logger import Image, KVWriter, Logger
 from stable_baselines3.common.vec_env import DummyVecEnv
 
 from area_mapping.atlas import Patch
+from area_mapping.global_atlas import GlobalAtlas
+from area_mapping.mapper import AreaMapper
+from synthetic_world import make_world, walk
 from tensorboard_callback import TensorBoardCallback
 from test_visit_count_merge import StubCountEnv, make_stub_env
 
@@ -117,7 +120,7 @@ def _textured(shape, seed):
 
 
 class AtlasStubEnv(StubCountEnv):
-    """StubCountEnv whose next pop_atlas_patches returns queued patches and
+    """StubCountEnv whose next pending_atlas_patches returns queued patches and
     which records every update it is pushed."""
 
     def __init__(self):
@@ -128,7 +131,7 @@ class AtlasStubEnv(StubCountEnv):
     def queue(self, patch):
         self.queued.append(patch)
 
-    def pop_atlas_patches(self):
+    def pending_atlas_patches(self):
         patches, self.queued = self.queued, []
         return patches
 
@@ -203,7 +206,7 @@ def test_atlas_image_waits_for_its_interval(tmp_path):
 
 
 class FailingAtlasEnv(AtlasStubEnv):
-    def pop_atlas_patches(self):
+    def pending_atlas_patches(self):
         raise RuntimeError("worker failure")
 
 
@@ -217,6 +220,60 @@ def test_atlas_sync_failure_is_contained(tmp_path):
         recorded = callback.model.logger.recorded
         assert "env_stats/areas_total" not in recorded
         assert recorded["env_stats/distinct_states_total"] == 0
+    finally:
+        vec_env.close()
+
+
+class MapperEnv(StubCountEnv):
+    """StubCountEnv whose atlas sync runs a real AreaMapper."""
+
+    def __init__(self):
+        super().__init__()
+        self.area_mapper = AreaMapper()
+
+    def explore(self, start, steps):
+        frames, _ = walk(_ROUTE, start, [(16, 0)] * steps)
+        for frame in frames:
+            self.area_mapper.observe(frame)
+
+    def pending_atlas_patches(self):
+        return self.area_mapper.pending_patches()
+
+    def apply_atlas_update(self, update):
+        self.area_mapper.apply_update(update)
+
+
+_ROUTE = make_world(height=144, width=960, seed=40)
+
+
+def test_failed_atlas_merge_loses_no_territory(tmp_path, monkeypatch):
+    """A merge that raises is retried with the same territory next sync,
+    rather than the workers' patches being dropped for good."""
+    vec_env = DummyVecEnv([MapperEnv])
+    try:
+        callback = make_atlas_callback(vec_env, tmp_path)
+        vec_env.env_method("explore", (0, 0), 10)
+        explored = vec_env.get_attr("area_mapper")[0].areas
+        explored_px = sum(area.known_pixels for area in explored.values())
+        assert explored_px > 0
+
+        real_merge = GlobalAtlas.merge
+        calls = []
+
+        def merge_failing_once(self, worker_patches):
+            calls.append(worker_patches)
+            if len(calls) == 1:
+                raise RuntimeError("merge failure")
+            return real_merge(self, worker_patches)
+
+        monkeypatch.setattr(GlobalAtlas, "merge", merge_failing_once)
+        callback._on_rollout_end()  # merge fails; must not raise
+        assert "env_stats/territory_px_total" not in callback.model.logger.recorded
+
+        callback._on_rollout_end()  # retried
+
+        assert callback.model.logger.recorded["env_stats/territory_px_total"] == explored_px
+        assert callback.global_atlas.known_pixels == explored_px
     finally:
         vec_env.close()
 

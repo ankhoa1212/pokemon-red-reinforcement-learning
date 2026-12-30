@@ -150,7 +150,7 @@ def test_workers_converge_on_the_global_atlas(route):
         for f in frames:
             mapper.observe(f)
 
-    updates, stats = atlas.merge([m.pop_patches() for m in mappers])
+    updates, stats = atlas.merge([m.pending_patches() for m in mappers])
     for mapper, update in zip(mappers, updates):
         mapper.apply_update(update)
 

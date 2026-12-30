@@ -60,6 +60,9 @@ class AreaMapper:
         # battle screen), so nothing is promoted until the next BREAK.
         self._no_promotion = False
         self._failed = False
+        # dirty_version of each area offered by the last pending_patches
+        # call, marked synced once the update merged from it is applied.
+        self._offered = {}
 
     # -- public API -------------------------------------------------------
 
@@ -88,25 +91,46 @@ class AreaMapper:
             self.start_segment()
             return 0
 
-    def pop_patches(self):
-        """Patches for everything painted into an area since the last call."""
+    def pending_patches(self):
+        """
+        Patches for everything painted into an area and not yet synced.
+
+        The same territory is offered again by every call until an update
+        merged from it is applied (see apply_update), so a merge that fails
+        loses nothing: the next sync simply sends it again. Re-sending is
+        harmless because applying a patch only fills pixels not yet known.
+        """
         patches = []
-        for area in self.areas.values():
-            patch = area.pop_patch()
+        self._offered = {}
+        for area_id, area in self.areas.items():
+            patch = area.pending_patch()
             if patch is not None:
                 patches.append(patch)
+                self._offered[area_id] = area.dirty_version
         return patches
 
     def apply_update(self, update):
         """
         Adopts a global atlas update: renames local areas to global ids,
         follows fusion aliases, and fills in other workers' territory.
-        Never raises.
+
+        The update must be the one merged from the last pending_patches
+        call, and applying it marks the territory offered there as synced.
+        An area painted again in between keeps its dirty region and is
+        offered again in full. Never raises.
         """
         try:
+            self._mark_offered_synced()
             self._apply_update(update)
         except Exception:
             logger.exception("Applying the global atlas update failed")
+
+    def _mark_offered_synced(self):
+        offered, self._offered = self._offered, {}
+        for area_id, version in offered.items():
+            area = self.areas.get(area_id)
+            if area is not None:
+                area.mark_synced(version)
 
     # -- frame processing -------------------------------------------------
 
