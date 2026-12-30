@@ -301,6 +301,62 @@ def test_worker_crash_mid_step_still_closes_and_raises_the_original_error(tmp_pa
     assert len(decoded_frames(video_folder / "training-episode-0.mp4")) == 2
 
 
+class HungStepWrapper(gym.Wrapper):
+    def step(self, action):
+        # Like an SDL2 worker, ignore the SIGTERM that terminate() and
+        # interpreter exit send, then never finish the step.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        while True:
+            time.sleep(1)
+
+
+def _hung_worker_in_subprocess():
+    """Runs inside a SubprocVecEnv worker process: a non-recording worker
+    whose step never returns and which ignores SIGTERM."""
+    settings = default_env_settings(Path(tempfile.mkdtemp()))
+    with patch("pokemon_red_env.PyBoy") as mock_pyboy_class:
+        mock_pyboy_class.return_value.screen.ndarray = make_frame(100)
+        return HungStepWrapper(create_env(settings, env_id=1, render_mode="rgb_array"))
+
+
+def test_closing_after_a_failure_kills_workers_that_never_exit(tmp_path):
+    """A worker stuck in step never reads 'close'. Closing must not leave
+    it running: interpreter exit would send it SIGTERM, which SDL2 workers
+    ignore, and then wait for it forever. Stuck workers share one close
+    timeout rather than each getting their own, and worker 0 still saves
+    its unfinished episode."""
+    video_folder = tmp_path / "videos"
+    vec_env = SubprocVecEnv(
+        [
+            functools.partial(_recording_training_worker_in_subprocess, str(video_folder), 100),
+            _hung_worker_in_subprocess,
+            _hung_worker_in_subprocess,
+        ]
+    )
+    close_timeout = 2.0
+    try:
+        vec_env.reset()
+        vec_env.step_async(np.zeros(3, dtype=np.int64))
+        time.sleep(0.5)  # let worker 0 finish its step and the others hang
+        with patch("main.WORKER_CLOSE_TIMEOUT_SECONDS", close_timeout):
+            with pytest.raises(KeyboardInterrupt):
+                with closing_training_envs(vec_env):
+                    started = time.monotonic()
+                    raise KeyboardInterrupt
+        elapsed = time.monotonic() - started
+        alive = [process.is_alive() for process in vec_env.processes]
+    finally:
+        for process in vec_env.processes:
+            if process.is_alive():
+                process.kill()
+            process.join()
+
+    assert alive == [False, False, False]
+    assert vec_env.closed
+    assert elapsed < 2 * close_timeout
+    assert os.listdir(video_folder) == ["training-episode-0.mp4"]
+
+
 def test_make_training_worker_keeps_ctrl_c_in_the_main_process(tmp_path):
     """Under the DummyVecEnv fallback workers are built in the main process,
     which must keep handling Ctrl+C."""

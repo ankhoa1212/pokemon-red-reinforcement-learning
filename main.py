@@ -16,6 +16,7 @@ from copy import deepcopy
 import multiprocessing
 import os
 import signal
+import time
 import uuid
 import datetime
 
@@ -47,8 +48,9 @@ ATLAS_IMAGE_INTERVAL = 10
 # max_steps.
 TRAINING_VIDEO_EPISODE_INTERVAL = 10
 
-# How long closing the training envs after a failure waits for each worker
-# to exit, which includes worker 0's RecordVideo encoding its last episode.
+# How long closing the training envs after a failure waits, in total, for
+# the workers to exit, which includes worker 0's RecordVideo encoding its
+# last episode. Workers still running after that are killed.
 WORKER_CLOSE_TIMEOUT_SECONDS = 120
 
 
@@ -165,6 +167,12 @@ def close_training_envs_after_failure(environments):
     at the first dead worker's broken pipe without joining the others.
     Each live worker instead finishes its step, leaves its reply unread,
     and closes on 'close'.
+
+    All workers share one WORKER_CLOSE_TIMEOUT_SECONDS deadline. A worker
+    still running after it (stuck in a step it never finishes) is killed:
+    otherwise interpreter exit would send it SIGTERM, which SDL2 workers
+    ignore, and then wait for it forever. A killed worker 0 loses the
+    episode it was recording.
     """
     if not isinstance(environments, SubprocVecEnv):
         environments.close()
@@ -174,8 +182,17 @@ def close_training_envs_after_failure(environments):
             remote.send(("close", None))
         except ConnectionError:
             pass
+    deadline = time.monotonic() + WORKER_CLOSE_TIMEOUT_SECONDS
     for process in environments.processes:
-        process.join(timeout=WORKER_CLOSE_TIMEOUT_SECONDS)
+        process.join(timeout=max(0.0, deadline - time.monotonic()))
+    for index, process in enumerate(environments.processes):
+        if process.is_alive():
+            print(
+                f"Training worker {index} did not exit within "
+                f"{WORKER_CLOSE_TIMEOUT_SECONDS}s of closing; killing it."
+            )
+            process.kill()
+            process.join()
     environments.closed = True
 
 
