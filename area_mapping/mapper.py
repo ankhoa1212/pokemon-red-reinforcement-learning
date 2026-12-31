@@ -21,6 +21,7 @@ which of its pixels change (animated tiles, moving sprites).
 
 import logging
 
+from area_mapping.area_set import AreaSet
 from area_mapping.atlas import AreaMap, best_unambiguous
 from area_mapping.motion import FixedBandDetector, Motion, classify_motion
 
@@ -39,7 +40,7 @@ NEAR_SEARCH_SCREENS = 1
 
 class AreaMapper:
     def __init__(self):
-        self.areas = {}
+        self.areas = AreaSet()
         self._next_local_id = -1
         self._bands = None
         self._prev = None
@@ -235,19 +236,18 @@ class AreaMapper:
     def _relocalize(self, view):
         if not self.areas:
             return None
-        last = self.areas.get(self._last_area_id)
-        if last is not None:
-            radius = NEAR_SEARCH_SCREENS * max(view.shape)
+        if self._last_area_id in self.areas:
             match = best_unambiguous(
-                last.locate(view, near=(self._last_x, self._last_y), radius=radius)
+                self.areas.find(
+                    view,
+                    area_id=self._last_area_id,
+                    near=(self._last_x, self._last_y),
+                    radius=NEAR_SEARCH_SCREENS * max(view.shape),
+                )
             )
             if match is not None:
                 return match
-        matches = []
-        for area in self.areas.values():
-            matches.extend(area.locate(view))
-        matches.sort(key=lambda m: m.mismatch)
-        return best_unambiguous(matches)
+        return best_unambiguous(self.areas.find(view))
 
     # -- global sync ------------------------------------------------------
 
@@ -270,14 +270,9 @@ class AreaMapper:
         if area is not None:
             target = self.areas.get(new_id)
             if target is None:
-                moved = area.shifted(dx, dy, area_id=new_id)
-                # Unsynced painting stays dirty so it is still sent upstream.
-                moved._dirty = None if area._dirty is None else [
-                    area._dirty[0] + dx, area._dirty[1] + dy, area._dirty[2] + dx, area._dirty[3] + dy
-                ]
-                self.areas[new_id] = moved
+                self.areas[new_id] = area.shifted(dx, dy, area_id=new_id)
             else:
-                target.paint_area(area, dx, dy, mark_dirty=area._dirty is not None)
+                target.paint_area(area, dx, dy, mark_dirty=area.has_unsynced)
         if self._area_id == old_id:
             self._area_id = new_id
             self._x += dx

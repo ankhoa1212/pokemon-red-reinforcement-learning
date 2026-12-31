@@ -1,5 +1,3 @@
-import time
-
 import numpy as np
 import pytest
 
@@ -72,77 +70,68 @@ def test_applied_patches_are_not_marked_dirty(world):
     assert target.pop_patch() is None
 
 
-# --- Locate ---------------------------------------------------------------
+# --- Verify ---------------------------------------------------------------
 
-def test_locate_finds_exact_position_of_a_crop(world):
-    area = _mapped(world, [(x, y) for x in range(0, 320, 16) for y in range(0, 240, 16)])
-
-    matches = area.locate(window(world, 128, 96))
-
-    assert matches[0].x == 128 and matches[0].y == 96
-
-
-def test_locate_tolerates_moved_sprites(world):
-    """Covers AE2: NPCs at new positions do not block re-identification."""
-    area = _mapped(world, [(x, 0) for x in range(0, 320, 16)])
-    view = window(world, 64, 0)
-    for sx, sy in [(10, 10), (60, 30), (110, 90), (30, 110), (130, 20), (80, 70)]:
-        view = with_sprite(view, sx, sy)
-
-    match = best_unambiguous(area.locate(view))
-
-    assert (match.x, match.y) == (64, 0)
-
-
-def test_locate_rejects_content_from_an_unrelated_world(world):
+def test_verify_accepts_the_true_position(world):
     area = _mapped(world, [(0, 0), (160, 0)])
-    other = make_world(seed=77)
 
-    assert area.locate(window(other, 0, 0)) == []
+    match = area.verify(window(world, 64, 0), 64, 0)
+
+    assert (match.area_id, match.x, match.y, match.mismatch) == (0, 64, 0, 0.0)
 
 
-def test_locate_rejects_a_similar_place_with_different_large_features(world):
-    """A place sharing background tiles but with a different large feature
-    (furniture, a building) must not match, unlike a moved sprite."""
+def test_verify_rejects_a_shifted_position(world):
+    area = _mapped(world, [(0, 0), (160, 0)])
+
+    assert area.verify(window(world, 64, 0), 72, 0) is None
+
+
+def test_verify_tolerates_moved_sprites(world):
     area = _mapped(world, [(0, 0)])
-    look_alike = window(world, 0, 0)
-    look_alike[40:80, 50:110] = 0
+    view = with_sprite(with_sprite(window(world, 0, 0), 20, 20), 100, 80)
 
-    assert area.locate(look_alike) == []
+    assert area.verify(view, 0, 0).mismatch > 0
 
 
-def test_locate_requires_half_the_frame_to_overlap_known_pixels(world):
+def test_verify_accepts_a_frame_hanging_off_the_map_by_less_than_half(world):
     area = _mapped(world, [(0, 0)])
 
-    # Only the left quarter of this view overlaps the mapped region.
-    assert area.locate(window(world, 120, 0)) == []
+    assert area.verify(window(world, 64, 0), 64, 0) is not None
+    assert area.verify(window(world, 96, 0), 96, 0) is None
 
 
-def test_locate_on_an_empty_map_returns_no_match():
-    assert AreaMap(0).locate(np.zeros((144, 160), dtype=np.uint8)) == []
+def test_verify_compares_only_valid_pixels(world):
+    area = _mapped(world, [(0, 0)])
+    view = window(world, 0, 0)
+    view[:, 100:] = 0
+    valid = np.ones_like(view, dtype=bool)
+    valid[:, 100:] = False
+
+    assert area.verify(view, 0, 0) is None
+    assert area.verify(view, 0, 0, valid) is not None
 
 
-def test_locate_near_restricts_the_search(world):
-    area = _mapped(world, [(x, 0) for x in range(0, 640, 16)])
-    view = window(world, 400, 0)
+def test_read_does_not_grow_the_canvas(world):
+    area = _mapped(world, [(0, 0)])
+    shape = area.pixels.shape
 
-    assert area.locate(view, near=(0, 0), radius=160) == []
-    assert area.locate(view, near=(380, 0), radius=160)[0].x == 400
+    pixels, known = area.read(-50, -50, 50, 50)
+
+    assert area.pixels.shape == shape
+    assert not known[:50].any() and known[50:, 50:].all()
+    assert np.array_equal(pixels[50:, 50:], window(world, 0, 0)[:50, :50])
 
 
-def test_locate_on_a_large_map_stays_well_under_an_emulator_step():
-    big_world = make_world(height=2000, width=2000, seed=4)
-    area = AreaMap(0)
-    area.paint(0, 0, big_world)
-    view = window(big_world, 1200, 900)
+def test_shifted_copies_keep_unsynced_painting_dirty(world):
+    area = _mapped(world, [(0, 0)])
 
-    start = time.perf_counter()
-    matches = area.locate(view)
-    elapsed = time.perf_counter() - start
+    moved = area.shifted(10, -5, area_id=7)
 
-    assert (matches[0].x, matches[0].y) == (1200, 900)
-    # Generous bound: one relocalization per segment start, not per step.
-    assert elapsed < 1.0, f"locate took {elapsed:.3f}s"
+    patch = moved.pending_patch()
+    assert moved.has_unsynced and moved.known_pixels == area.known_pixels
+    assert (patch.area_id, patch.x, patch.y) == (7, 10, -5)
+    area.mark_synced()
+    assert not area.shifted(1, 1).has_unsynced
 
 
 # --- Ambiguity ------------------------------------------------------------
@@ -154,6 +143,8 @@ def test_two_close_candidates_at_different_positions_in_one_area_are_ambiguous()
 
 
 def test_identical_places_in_different_areas_pick_the_best():
+    """Look-alike places in different areas are not ambiguous: the atlas
+    fuses areas that match, so the best match is taken."""
     matches = [Match(0, 0, 0, 0.010), Match(1, 64, 0, 0.011)]
 
     assert best_unambiguous(matches) == matches[0]
@@ -188,26 +179,6 @@ def test_note_changes_ignores_a_frame_that_does_not_fit_the_map(world):
     assert not area.volatile.any()
 
 
-def _animation_phase(world, seed):
-    """The view at (64, 0) with its bottom band in one animation phase."""
-    view = window(world, 64, 0)
-    view[120:144, :] = np.random.RandomState(seed).choice([0, 85, 153, 255], size=(24, 160))
-    return view
-
-
-def test_locate_ignores_volatile_regions(world):
-    """Covers AE2 outdoors: an animated region seen changing is excluded,
-    so re-entry still matches whichever phase the animation is in."""
-    area = _mapped(world, [(x, 0) for x in range(0, 320, 16)])
-    assert best_unambiguous(area.locate(_animation_phase(world, 1))) is None
-    area.note_changes(64, 0, _animation_phase(world, 1))
-    area.note_changes(64, 0, _animation_phase(world, 2))
-
-    match = best_unambiguous(area.locate(_animation_phase(world, 1)))
-
-    assert (match.x, match.y) == (64, 0)
-
-
 def test_volatile_marks_travel_with_patches(world):
     area = _mapped(world, [(0, 0)])
     view = window(world, 0, 0)
@@ -218,26 +189,3 @@ def test_volatile_marks_travel_with_patches(world):
     copy.apply_patch(area.pop_patch())
 
     assert copy.volatile.sum() == area.volatile.sum() > 0
-
-
-def test_locate_finds_a_view_in_a_large_repetitive_map_with_volatile_regions():
-    """Regression from the real run: on a big, repetitive outdoor map where
-    animated water and baked-in sprites made a third of the pixels
-    volatile, the coarse search ranked small flat overlaps above the true
-    placement and missed it."""
-    world = make_world(height=480, width=480, seed=12, tileset_size=6)
-    world[200:280, 40:440] = 255  # a long flat path
-    area = AreaMap(0)
-    area.paint(0, 0, world)
-    rng = np.random.RandomState(0)
-    for _ in range(60):
-        y, x = rng.randint(0, 460), rng.randint(0, 460)
-        area.volatile[y:y + 20, x:x + 20] = True
-    area.volatile[300:400, :] = True
-
-    found = 0
-    for x, y in [(16, 16), (160, 40), (300, 120), (64, 170), (240, 300)]:
-        match = best_unambiguous(area.locate(window(world, x, y)))
-        found += match is not None and (match.x, match.y) == (x, y)
-
-    assert found == 5

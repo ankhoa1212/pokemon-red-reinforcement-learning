@@ -1,6 +1,8 @@
 """
 Growable per-area maps with exact territory counting, dirty-region
-patches for cross-worker sync, and a sprite-tolerant locate.
+patches for cross-worker sync, and a sprite-tolerant check of whether a
+frame fits at a given position (finding candidate positions is
+area_set.AreaSet's job).
 
 Coordinates are "world" coordinates local to one area: an integer grid
 whose origin is wherever the area's first frame was placed. A canvas
@@ -17,7 +19,7 @@ import numpy as np
 # walk in one direction does not reallocate on every step.
 GROWTH_CHUNK = 256
 
-# A locate candidate must overlap known map pixels on at least this
+# A frame placed on a map must overlap known map pixels on at least this
 # fraction of the frame...
 MIN_LOCATE_OVERLAP = 0.5
 
@@ -33,21 +35,15 @@ MAX_LOCATE_MISMATCH = 0.15
 # re-entries peaked near 1% and look-alike rooms started above 6%.
 MAX_MISMATCH_BLOB_FRACTION = 0.03
 
-# A locate candidate also needs at least this fraction of the frame on
+# A placement also needs at least this fraction of the frame on
 # stable (known, non-volatile) map pixels, so a view that is mostly
 # animated water or wandering sprites is never matched on too little.
 MIN_MATCHABLE_FRACTION = 0.25
 
-# Two passing candidates at clearly different positions whose mismatch is
-# within this margin make the match ambiguous (repetitive terrain), and
-# the locate reports no match rather than guess.
+# Two passing candidates in one area at clearly different positions whose
+# mismatch is within this margin make the match ambiguous (repetitive
+# terrain), and the search reports no match rather than guess.
 AMBIGUITY_MARGIN = 0.02
-
-# The coarse search runs on maps downsampled by this factor.
-COARSE_FACTOR = 4
-
-# How many coarse candidates are refined at full resolution.
-COARSE_CANDIDATES = 6
 
 # Two intensities closer than this count as equal when verifying a match.
 VERIFY_TOLERANCE = 16
@@ -80,27 +76,6 @@ class Match:
     mismatch: float
 
 
-def _masked_mse(pixels, known, template):
-    """
-    Mean squared error of template against every placement inside
-    (pixels, known), counting only known pixels, plus the known-pixel
-    count per placement. Uses correlation identities so the whole search
-    runs as three cv2.matchTemplate calls.
-    """
-    weight = known.astype(np.float32)
-    image = pixels.astype(np.float32) * weight
-    tmpl = template.astype(np.float32)
-    ones = np.ones_like(tmpl)
-    overlap = cv2.matchTemplate(weight, ones, cv2.TM_CCORR)
-    ssd = (
-        cv2.matchTemplate(image * image, ones, cv2.TM_CCORR)
-        - 2 * cv2.matchTemplate(image, tmpl, cv2.TM_CCORR)
-        + cv2.matchTemplate(weight, tmpl * tmpl, cv2.TM_CCORR)
-    )
-    mse = np.where(overlap > 0, ssd / np.maximum(overlap, 1e-6), np.inf)
-    return mse, overlap
-
-
 def _largest_blob_fraction(mismatch):
     """Area of the largest connected mismatch region (after merging pixels
     one apart) as a fraction of the frame."""
@@ -128,9 +103,13 @@ class AreaMap:
         self.pixels = np.zeros((0, 0), dtype=np.uint8)
         self.known = np.zeros((0, 0), dtype=bool)
         self.volatile = np.zeros((0, 0), dtype=bool)
+        self._known_count = 0
         # Canvas index of world (0, 0).
         self.origin_x = 0
         self.origin_y = 0
+        # World rectangle [x0, y0, x1, y1) holding pixels that became known
+        # since an AreaSet last indexed this map, or None.
+        self._unindexed = None
         # Dirty rectangle in world coordinates since the last mark_synced,
         # as [x0, y0, x1, y1) or None.
         self._dirty = None
@@ -143,7 +122,7 @@ class AreaMap:
 
     @property
     def known_pixels(self):
-        return int(self.known.sum())
+        return self._known_count
 
     def world_bounds(self):
         """[x0, y0, x1, y1) of the canvas in world coordinates."""
@@ -178,6 +157,23 @@ class AreaMap:
         self.origin_x += left
         self.origin_y += top
 
+    def _grow_unindexed(self, x0, y0, x1, y1):
+        if self._unindexed is None:
+            self._unindexed = [x0, y0, x1, y1]
+        else:
+            u = self._unindexed
+            self._unindexed = [min(u[0], x0), min(u[1], y0), max(u[2], x1), max(u[3], y1)]
+
+    def mark_unindexed(self):
+        """Marks the whole map as not yet indexed (see area_set.AreaSet)."""
+        self._unindexed = list(self.world_bounds()) if self._known_count else None
+
+    def take_unindexed(self):
+        """Returns the world rectangle painted since the last call (or since
+        mark_unindexed), or None, and clears it."""
+        region, self._unindexed = self._unindexed, None
+        return region
+
     def _mark_dirty(self, x0, y0, x1, y1):
         self.dirty_version += 1
         if self._dirty is None:
@@ -208,6 +204,8 @@ class AreaMap:
         if new:
             self.pixels[region][fill] = pixels[fill]
             self.known[region] |= fill
+            self._known_count += new
+            self._grow_unindexed(x, y, x + w, y + h)
         newly_volatile = False
         if volatile is not None:
             marks = volatile & self.known[region] & ~self.volatile[region]
@@ -302,154 +300,94 @@ class AreaMap:
         return self.crop_patch(*self.world_bounds())
 
     def shifted(self, dx, dy, area_id=None):
-        """A copy whose world coordinates are translated by (dx, dy)."""
+        """
+        A copy whose world coordinates are translated by (dx, dy). Unsynced
+        painting stays dirty (moved along), so it is still sent upstream.
+        """
         copy = AreaMap(self.area_id if area_id is None else area_id)
         copy.pixels = self.pixels.copy()
         copy.known = self.known.copy()
         copy.volatile = self.volatile.copy()
+        copy._known_count = self._known_count
         copy.origin_x = self.origin_x - dx
         copy.origin_y = self.origin_y - dy
+        if self._dirty is not None:
+            d = self._dirty
+            copy._dirty = [d[0] + dx, d[1] + dy, d[2] + dx, d[3] + dy]
+            copy.dirty_version = self.dirty_version
         return copy
+
+    @property
+    def has_unsynced(self):
+        """Whether anything was painted since the last mark_synced."""
+        return self._dirty is not None
 
     # -- reading ----------------------------------------------------------
 
-    def locate(self, frame, near=None, radius=None):
+    def read(self, x0, y0, x1, y1):
         """
-        Finds where frame best fits this map, tolerating moved sprites and
-        animated tiles. The frame may hang off the known region by up to
-        half its size.
+        (pixels, known) of the world rectangle [x0, x1) x [y0, y1), without
+        growing the canvas: anything outside it reads as unknown.
+        """
+        return self._read(x0, y0, x1, y1)[:2]
+
+    def _read(self, x0, y0, x1, y1):
+        h, w = y1 - y0, x1 - x0
+        pixels = np.zeros((h, w), dtype=np.uint8)
+        known = np.zeros((h, w), dtype=bool)
+        volatile = np.zeros((h, w), dtype=bool)
+        ch, cw = self.pixels.shape
+        cx0, cy0 = x0 + self.origin_x, y0 + self.origin_y
+        sx0, sy0 = max(0, cx0), max(0, cy0)
+        sx1, sy1 = min(cw, cx0 + w), min(ch, cy0 + h)
+        if sx1 > sx0 and sy1 > sy0:
+            dst = (slice(sy0 - cy0, sy1 - cy0), slice(sx0 - cx0, sx1 - cx0))
+            src = (slice(sy0, sy1), slice(sx0, sx1))
+            pixels[dst] = self.pixels[src]
+            known[dst] = self.known[src]
+            volatile[dst] = self.volatile[src]
+        return pixels, known, volatile
+
+    def verify(self, frame, x, y, valid=None):
+        """
+        Whether frame fits this map with its top-left at world (x, y),
+        tolerating moved sprites and animated tiles: the frame must overlap
+        known pixels on at least MIN_LOCATE_OVERLAP of its area and stable
+        ones on at least MIN_MATCHABLE_FRACTION, and the pixels that
+        disagree must be few (MAX_LOCATE_MISMATCH) and small blobs
+        (MAX_MISMATCH_BLOB_FRACTION). The frame may hang off the known
+        region by up to half its size.
 
         Args:
             frame: single-channel uint8 frame.
-            near: optional world (x, y) to restrict the search around.
-            radius: search radius in pixels around near.
+            x, y: world position of the frame's top-left corner.
+            valid: optional bool mask of the frame pixels to compare.
 
         Returns:
-            A list of passing Match candidates, best first (possibly empty).
+            A Match, or None.
         """
-        if self.known_pixels == 0:
-            return []
         fh, fw = frame.shape
-        pad_y, pad_x = fh // 2, fw // 2
-        pad = ((pad_y, pad_y), (pad_x, pad_x))
-        pixels = np.pad(self.pixels, pad)
-        known = np.pad(self.known, pad)
-        matchable = np.pad(self.known & ~self.volatile, pad)
-        # World position of padded-canvas index (0, 0).
-        base_x = -self.origin_x - pad_x
-        base_y = -self.origin_y - pad_y
-        if near is not None:
-            cx0 = max(0, near[0] - radius - base_x)
-            cy0 = max(0, near[1] - radius - base_y)
-            cx1 = min(pixels.shape[1], near[0] + radius + fw - base_x)
-            cy1 = min(pixels.shape[0], near[1] + radius + fh - base_y)
-            if cx1 - cx0 < fw or cy1 - cy0 < fh:
-                return []
-            pixels = pixels[cy0:cy1, cx0:cx1]
-            known = known[cy0:cy1, cx0:cx1]
-            matchable = matchable[cy0:cy1, cx0:cx1]
-            base_x += cx0
-            base_y += cy0
-        if pixels.shape[0] < fh or pixels.shape[1] < fw:
-            return []
-
-        candidates = self._coarse_candidates(pixels, known, matchable, frame)
-        matches = []
-        for cx, cy in candidates:
-            refined = self._refine(pixels, known, matchable, frame, cx, cy)
-            if refined is not None:
-                x, y, mismatch = refined
-                matches.append(Match(self.area_id, x + base_x, y + base_y, mismatch))
-        matches.sort(key=lambda m: m.mismatch)
-        deduped = []
-        for m in matches:
-            if all(abs(m.x - d.x) > 2 or abs(m.y - d.y) > 2 for d in deduped):
-                deduped.append(m)
-        return deduped
-
-    def _coarse_candidates(self, pixels, known, matchable, frame):
-        fh, fw = frame.shape
-        f = COARSE_FACTOR
-        if pixels.shape[0] < fh * 2 and pixels.shape[1] < fw * 2:
-            f = 1
-
-        def shrink(image):
-            if f == 1:
-                return image.astype(np.float32)
-            return cv2.resize(image.astype(np.float32), None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
-
-        # Only coarse cells made entirely of stable pixels are compared: a
-        # partly volatile cell averages different pixels on the map side
-        # than on the frame side.
-        coverage = shrink(matchable)
-        small_pixels = np.where(coverage > 0, shrink(pixels.astype(np.float32) * matchable) / np.maximum(coverage, 1e-6), 0)
-        weight = (coverage > 0.999).astype(np.float32)
-        small_known = shrink(known)
-        small_frame = shrink(frame)
-        if small_pixels.shape[0] < small_frame.shape[0] or small_pixels.shape[1] < small_frame.shape[1]:
-            return []
-        mse, usable = _masked_mse(small_pixels, weight, small_frame)
-        overlap = cv2.matchTemplate(small_known, np.ones_like(small_frame), cv2.TM_CCORR)
-        valid = (overlap >= MIN_LOCATE_OVERLAP * small_frame.size * 0.9) & (
-            usable >= MIN_MATCHABLE_FRACTION * small_frame.size * 0.9
-        )
-        # Rank by expected error over the whole frame: pixels without map
-        # evidence are charged the frame's own variance (the error expected
-        # by chance), so a placement overlapping a small, flat part of the
-        # map cannot outrank one that matches over far more pixels.
-        chance = float(small_frame.var())
-        size = small_frame.size
-        score = (np.where(np.isfinite(mse), mse, 0) * usable + chance * np.maximum(size - usable, 0)) / size
-        mse = np.where(valid, score, np.inf)
-        order = np.argsort(mse, axis=None)[: COARSE_CANDIDATES * 4]
-        picks = []
-        for idx in order:
-            y, x = np.unravel_index(idx, mse.shape)
-            if not np.isfinite(mse[y, x]):
-                break
-            if all(abs(x - px) > 1 or abs(y - py) > 1 for px, py in picks):
-                picks.append((x, y))
-            if len(picks) == COARSE_CANDIDATES:
-                break
-        return [(x * f, y * f) for x, y in picks]
-
-    def _refine(self, pixels, known, matchable, frame, cx, cy):
-        """Exact full-resolution placement near a coarse candidate."""
-        fh, fw = frame.shape
-        r = COARSE_FACTOR
-        x0, y0 = max(0, cx - r), max(0, cy - r)
-        x1 = min(pixels.shape[1], cx + r + fw)
-        y1 = min(pixels.shape[0], cy + r + fh)
-        if x1 - x0 < fw or y1 - y0 < fh:
+        pixels, known, volatile = self._read(x, y, x + fw, y + fh)
+        if valid is not None:
+            known = known & valid
+        matchable = known & ~volatile
+        if known.sum() < MIN_LOCATE_OVERLAP * frame.size or matchable.sum() < MIN_MATCHABLE_FRACTION * frame.size:
             return None
-        window = (slice(y0, y1), slice(x0, x1))
-        mse, usable = _masked_mse(pixels[window], matchable[window], frame)
-        overlap = cv2.matchTemplate(
-            known[window].astype(np.float32), np.ones(frame.shape, np.float32), cv2.TM_CCORR
-        )
-        valid = (overlap >= MIN_LOCATE_OVERLAP * frame.size) & (
-            usable >= MIN_MATCHABLE_FRACTION * frame.size
-        )
-        mse = np.where(valid, mse, np.inf)
-        idx = int(np.argmin(mse))
-        y, x = np.unravel_index(idx, mse.shape)
-        if not np.isfinite(mse[y, x]):
-            return None
-        x += x0
-        y += y0
-        region_matchable = matchable[y:y + fh, x:x + fw]
-        diff = np.abs(pixels[y:y + fh, x:x + fw].astype(np.int16) - frame.astype(np.int16)) > VERIFY_TOLERANCE
-        diff &= region_matchable
-        mismatch = float(diff[region_matchable].mean())
+        diff = matchable & (np.abs(pixels.astype(np.int16) - frame.astype(np.int16)) > VERIFY_TOLERANCE)
+        mismatch = float(diff.sum()) / float(matchable.sum())
         if mismatch > MAX_LOCATE_MISMATCH or _largest_blob_fraction(diff) > MAX_MISMATCH_BLOB_FRACTION:
             return None
-        return int(x), int(y), mismatch
+        return Match(self.area_id, int(x), int(y), mismatch)
 
 
 def best_unambiguous(matches):
     """
-    The best match if it is clearly better than any match at a different
-    position, else None. matches must be sorted best first.
+    The best match if no other match in the same area, at a clearly
+    different position, comes within AMBIGUITY_MARGIN of it (repetitive
+    terrain), else None. Matches in other areas never make it ambiguous:
+    look-alike places in different areas (two identical Pokemon Centers)
+    are one place to a pixel-only mapper, and the atlas fuses areas that
+    match. matches must be sorted best first.
     """
     if not matches:
         return None
