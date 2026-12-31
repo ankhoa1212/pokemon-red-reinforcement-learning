@@ -28,6 +28,11 @@ To run the program:
 ```
 python main.py
 ```
+Training saves a video of every 10th episode of one worker to `videos/<run_id>/`; stopping it early (e.g. Ctrl+C) still saves the episode being recorded.
+To watch the latest trained model play and save a video of each episode to `videos/<run_id>/`:
+```
+python test.py --run_mode load_from_file --record_video --episodes 1 --episode_length 1000
+```
 To check area mapping against the game's own map ids (the harness reads them from RAM; the mapper never does):
 ```
 python tools/evaluate_area_mapping.py --rom path/to/pokemon_red.gb --steps 6000 --out area_eval/
@@ -45,5 +50,5 @@ It prints false splits, merges, and per-step mapping cost, and saves the atlas a
 - [x] Add identification of new areas (pixel-only and game-agnostic for 2D scrolling games: each step reports newly revealed territory as `new_territory_px` in `info`, and TensorBoard tracks `areas_total`, `areas_new`, and `territory_px_total`)
   - [x] Test template matching method (sprite-tolerant template matching recognizes revisited areas after doors and fades; scored against the ROM's own map ids with `tools/evaluate_area_mapping.py`)
 - [ ] Adjust reward based on exploring map with map stitching and new area identification
-- [ ] Save video of agent runs ([here](https://gymnasium.farama.org/introduction/record_agent/))
+- [x] Save video of agent runs ([here](https://gymnasium.farama.org/introduction/record_agent/)) (Gymnasium `RecordVideo`; see Usage)
 - [ ] Optimize training (consider cnn policy [here](https://stable-baselines.readthedocs.io/en/master/modules/policies.html#stable_baselines.common.policies.CnnPolicy) for gpu acceleration)
