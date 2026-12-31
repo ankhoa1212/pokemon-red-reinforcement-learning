@@ -391,10 +391,32 @@ def test_latest_model_path_picks_newest_checkpoint_or_final_model(tmp_path, monk
     for path in (final_model, checkpoint):
         open(path, "wb").close()
 
-    with patch("os.path.getctime", side_effect={final_model: 2.0, checkpoint: 1.0}.get):
-        assert playback.latest_model_path() == final_model
-    with patch("os.path.getctime", side_effect={final_model: 1.0, checkpoint: 2.0}.get):
-        assert playback.latest_model_path() == checkpoint
+    os.utime(final_model, (2000, 2000))
+    os.utime(checkpoint, (1000, 1000))
+    assert playback.latest_model_path() == final_model
+    os.utime(final_model, (1000, 1000))
+    os.utime(checkpoint, (2000, 2000))
+    assert playback.latest_model_path() == checkpoint
+
+
+def test_latest_model_path_ignores_metadata_changes(tmp_path, monkeypatch):
+    """Copying or chmod-ing an older model updates its inode change time but
+    not when it was written; the newest written model still wins."""
+    playback = load_playback_script()
+    monkeypatch.chdir(tmp_path)
+    os.makedirs(playback.CHECKPOINT_DIR)
+    os.makedirs(playback.MODEL_DIR)
+    final_model = os.path.join(playback.MODEL_DIR, "trainer_ppo_model.zip")
+    checkpoint = os.path.join(playback.CHECKPOINT_DIR, "trainer_100_steps.zip")
+    for path in (checkpoint, final_model):
+        open(path, "wb").close()
+    os.utime(checkpoint, (1000, 1000))
+    os.utime(final_model, (2000, 2000))
+    time.sleep(0.05)
+
+    os.chmod(checkpoint, 0o600)
+
+    assert playback.latest_model_path() == final_model
 
 
 # --- Edge case -----------------------------------------------------------
