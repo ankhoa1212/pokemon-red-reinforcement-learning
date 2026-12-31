@@ -18,12 +18,18 @@ its place as long as enough of it shows unchanged map. Squares with no
 texture, and squares so common that they vote everywhere (grass, water),
 are skipped.
 
+The squares that voted for a placement must also cover enough of the view
+(MIN_VOTE_COVERAGE). In a uniform field every terrain square is skipped as
+too common, and the only votes left come from the few squares around the
+player sprite, which point to wherever that sprite was first painted
+rather than to where the view is. Such a view gets no match.
+
 The map's own pixels never change once known (first write wins), so index
 entries are only ever added. Painting just records which region is not yet
 indexed; indexing runs when a search needs it.
 """
 
-from collections import Counter
+from collections import defaultdict
 from collections.abc import Mapping
 
 import cv2
@@ -47,6 +53,14 @@ MIN_VOTES = 3
 
 # At most this many placements (the ones with the most votes) are verified.
 CANDIDATES = 8
+
+# The squares that voted for a placement must together cover at least this
+# fraction of the view's valid pixels, or the placement is not verified. The
+# indexed squares touching one 16 x 16 sprite cover at most 40 x 40 pixels, 7%
+# of a screen. Correct placements in real rooms, which are mostly flat floor
+# and void, start near 9% with a median of 22%, so a much higher bound loses
+# them: from 20% on, the real bedroom run splits its two rooms into seven.
+MIN_VOTE_COVERAGE = 0.10
 
 _BLOCK = STRIDE
 _ROW_KEYS = np.array(
@@ -152,6 +166,14 @@ def _textured(pixels):
     return (low != high)[: h - PATCH + 1, : w - PATCH + 1]
 
 
+def _covered_pixels(offsets, shape):
+    """How many pixels of a view the squares at offsets (x, y) cover together."""
+    covered = np.zeros(shape, dtype=bool)
+    for x, y in offsets:
+        covered[y:y + PATCH, x:x + PATCH] = True
+    return np.count_nonzero(covered)
+
+
 class AreaSet(Mapping):
     """
     Areas by id (a read-only mapping, plus item assignment, del and pop),
@@ -222,15 +244,18 @@ class AreaSet(Mapping):
         self._catch_up()
         votes = self._votes(view, valid)
         ranked = []
-        for (aid, x, y), count in votes.items():
-            if count < MIN_VOTES or aid == exclude or (area_id is not None and aid != area_id):
+        for (aid, x, y), offsets in votes.items():
+            if len(offsets) < MIN_VOTES or aid == exclude or (area_id is not None and aid != area_id):
                 continue
             if near is not None and (abs(x - near[0]) > radius or abs(y - near[1]) > radius):
                 continue
-            ranked.append((-count, aid, x, y))
+            ranked.append((-len(offsets), aid, x, y))
         ranked.sort()
+        min_covered = MIN_VOTE_COVERAGE * (view.size if valid is None else np.count_nonzero(valid))
         matches = []
         for _, aid, x, y in ranked[:CANDIDATES]:
+            if _covered_pixels(votes[(aid, x, y)], view.shape) < min_covered:
+                continue
             match = self._areas[aid].verify(view, x, y, valid)
             if match is not None:
                 matches.append(match)
@@ -242,8 +267,11 @@ class AreaSet(Mapping):
         return deduped
 
     def _votes(self, view, valid):
+        """Placement (area_id, x, y) -> the view offsets (qx, qy) of the
+        squares that voted for it."""
+        votes = defaultdict(list)
         if view.shape[0] < PATCH or view.shape[1] < PATCH:
-            return Counter()
+            return votes
         hashes = square_hashes(view)
         usable = _textured(view)
         if valid is not None:
@@ -252,16 +280,16 @@ class AreaSet(Mapping):
         flat = hashes[ys, xs]
         order = np.argsort(flat, kind="stable")
         unique, starts, counts = np.unique(flat[order], return_index=True, return_counts=True)
-        votes = Counter()
         postings = self._postings
         for h, start, count in zip(unique.tolist(), starts.tolist(), counts.tolist()):
             posting = postings.get(h)
             if not posting or count * len(posting) > MAX_VOTES_PER_HASH:
                 continue
             picked = order[start:start + count]
-            for qx, qy in zip(xs[picked].tolist(), ys[picked].tolist()):
+            for offset in zip(xs[picked].tolist(), ys[picked].tolist()):
+                qx, qy = offset
                 for aid, wx, wy in posting:
-                    votes[(aid, wx - qx, wy - qy)] += 1
+                    votes[(aid, wx - qx, wy - qy)].append(offset)
         return votes
 
     # -- indexing ---------------------------------------------------------

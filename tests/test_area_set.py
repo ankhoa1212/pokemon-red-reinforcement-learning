@@ -6,7 +6,7 @@ import pytest
 from area_mapping import area_set
 from area_mapping.area_set import AreaSet, grid_squares, square_hashes
 from area_mapping.atlas import AreaMap, best_unambiguous
-from synthetic_world import make_world, window, with_sprite
+from synthetic_world import make_field, make_world, window, with_sprite
 
 
 @pytest.fixture(scope="module")
@@ -158,6 +158,23 @@ def test_replacing_an_area_reindexes_it_at_its_new_coordinates(world):
 def test_an_area_must_be_stored_under_its_own_id(world):
     with pytest.raises(ValueError):
         AreaSet()[1] = AreaMap(2)
+
+
+def test_find_does_not_place_a_uniform_field_by_the_player_sprite():
+    """In a uniform field only the squares around the player sprite are
+    distinctive, and they point to where the sprite was first painted. That
+    is not evidence of where the view is, so there must be no match."""
+    field = make_field(480, 640)
+    area = AreaMap(0)
+    for x in range(0, 400, 16):
+        for y in range(0, 200, 16):
+            area.paint(x, y, with_sprite(window(field, x, y), 64, 60))
+    areas = _set_of(area)
+    view = with_sprite(window(field, 320, 160), 64, 60)
+    assert area.verify(view, 0, 0) is not None
+    assert area.verify(view, 320, 160) is not None
+
+    assert best_unambiguous(areas.find(view)) is None
 
 
 # --- Volatile pixels --------------------------------------------------------
