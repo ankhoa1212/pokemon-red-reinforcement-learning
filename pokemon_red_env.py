@@ -82,10 +82,15 @@ class PokemonRedEnv(Env):
         self._visit_count_delta = Counter()
         # Pixel-only area mapping (see area_mapping/). Lives for the whole
         # run, across episode resets, so territory is never re-earned by
-        # simply starting a new episode. Purely observational: nothing it
-        # computes feeds into reward, termination, or observations.
+        # simply starting a new episode. Never affects termination or
+        # observations; it affects reward only through the weight below.
         self.area_mapper = AreaMapper()
         self._territory_px_episode = 0
+        # Reward for revealing one full screen of new map territory, added
+        # to the visit-count reward (whose maximum is 1 per step). Smaller
+        # reveals earn a proportional share. 0 disables it.
+        self.territory_reward_weight = settings.get("territory_reward_weight", 0.0)
+        self._territory_reward_episode = 0.0
         self.info = []
         self._fitness = 0
         self._previous_fitness = 0
@@ -128,10 +133,12 @@ class PokemonRedEnv(Env):
     def step(self, action):
         if action is not None:
             self.do_action(action)
-        reward=self.calculate_fitness()
         observation=self._get_obs()
         new_territory_px = self.area_mapper.observe(observation["screen"])
         self._territory_px_episode += new_territory_px
+        territory_reward = self.territory_reward(new_territory_px)
+        self._territory_reward_episode += territory_reward
+        reward=self.calculate_fitness(territory_reward)
         self.steps += 1
         if self.debug:
             print(f"Step: {self.steps}/{self.max_steps}, Fitness: {self._fitness}, Reward: {reward}, Id: {self.id}")
@@ -147,6 +154,10 @@ class PokemonRedEnv(Env):
             # Running total for the episode, so the callback's final-step
             # aggregation (calculate_values) logs a meaningful episode value.
             "territory_px_episode": self._territory_px_episode,
+            # The part of "fitness" (the episode's total reward) that came
+            # from territory; the rest came from visit counts. Compare the
+            # two in TensorBoard to tune territory_reward_weight.
+            "territory_reward_episode": self._territory_reward_episode,
         }
         self.info.append(info)
 
@@ -181,7 +192,22 @@ class PokemonRedEnv(Env):
                 self.pyboy.send_input(self.release_actions[action])
             self.pyboy.tick()
 
-    def calculate_fitness(self):
+    def territory_reward(self, new_territory_px):
+        """
+        Reward for new_territory_px newly revealed map pixels:
+        territory_reward_weight per full screen of them.
+
+        Measured in screens, not pixels, so the weight means the same for
+        any screen size and compares directly with the visit-count reward.
+        """
+        rows, cols = self.output_shape
+        return self.territory_reward_weight * new_territory_px / (rows * cols)
+
+    def calculate_fitness(self, territory_reward=0.0):
+        """
+        Counts a visit to the current screen and returns the step's reward:
+        1/sqrt(visit count) plus territory_reward.
+        """
         self._previous_fitness=self._fitness
         screen = self._get_obs()["screen"]
         state_hash = hash_screen_state(
@@ -190,7 +216,7 @@ class PokemonRedEnv(Env):
         self.visit_counts[state_hash] += 1
         self._visit_count_delta[state_hash] += 1
         visit_count = self.visit_counts[state_hash]
-        reward = 1 / sqrt(visit_count)
+        reward = 1 / sqrt(visit_count) + territory_reward
 
         if visit_count == 1:
             img = Image.fromarray(screen)
@@ -199,7 +225,7 @@ class PokemonRedEnv(Env):
             img.save(image_dir / f"{state_hash.hex()}.png")
 
         self._fitness += reward
-        return self._fitness-self._previous_fitness
+        return reward
 
     def reset(self, seed=None, **kwargs):
         super().reset(seed=seed, **kwargs)
@@ -215,6 +241,7 @@ class PokemonRedEnv(Env):
         self.info = []
         self.steps = 0
         self._territory_px_episode = 0
+        self._territory_reward_episode = 0.0
 
         observation = self._get_obs()
         # Loading the start state jumps the screen, so the new episode
