@@ -270,9 +270,10 @@ class TensorBoardCallback(BaseCallback):
     def _sync_atlas(self) -> None:
         """
         Merges every worker's new area-map patches into the global atlas,
-        pushes the result back, and logs area and territory totals. Area
-        mapping is observational, so any failure here is logged and
-        skipped rather than allowed to stop training.
+        pushes the result back, and logs area and territory totals. Any
+        failure here is logged and skipped rather than allowed to stop
+        training: until a later sync succeeds, workers just keep earning
+        territory reward against their own maps.
         """
         try:
             stats = sync_atlas(self.training_env, self._ensure_global_atlas())

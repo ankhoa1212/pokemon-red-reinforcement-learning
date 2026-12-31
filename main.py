@@ -40,6 +40,13 @@ SYNC_INTERVAL = 1
 # TensorBoardCallback).
 ATLAS_IMAGE_INTERVAL = 10
 
+# Reward for revealing one full screen of new map territory, on top of the
+# visit-count reward (at most 1 per step, for a never-seen state). At 1.0,
+# a screenful of new map is worth as much as one never-seen state. This is a
+# starting point, not a tuned value: compare env_stats/territory_reward_episode
+# with env_stats/fitness in TensorBoard to adjust it. 0 disables it.
+TERRITORY_REWARD_WEIGHT = 1.0
+
 # Training records every Nth episode of worker 0 only (one mp4 per recorded
 # episode under VIDEO_DIR/<run_id>/), so the other workers never render
 # and the encode cost is amortized over N episodes. Set to None to
@@ -240,6 +247,7 @@ if __name__ == "__main__":
         # override here to compare configs across runs without editing code.
         "hash_downsample_size": DOWNSAMPLE_SIZE,
         "hash_quantization_levels": QUANTIZATION_LEVELS,
+        "territory_reward_weight": TERRITORY_REWARD_WEIGHT,
     }
 
     training_video_folder = (
