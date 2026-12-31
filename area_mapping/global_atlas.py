@@ -127,7 +127,7 @@ class GlobalAtlas:
                 if area is None:
                     area = AreaMap(global_id)
                     self.areas[global_id] = area
-                revealed = area.apply_patch(patch, dx, dy)
+                area.apply_patch(patch, dx, dy)
                 moved = Patch(
                     global_id,
                     patch.x + dx,
@@ -137,10 +137,7 @@ class GlobalAtlas:
                     None if patch.volatile is None else patch.volatile.copy(),
                 )
                 applied.append(moved)
-                if revealed:
-                    # Only new territory can overlap another area: a region
-                    # already known was checked when it first arrived.
-                    self._touch(touched, moved)
+                self._touch(touched, moved)
 
         aliases_this_sync, fusion_patches = self._fuse(touched)
         stats = MergeStats(
@@ -187,7 +184,7 @@ class GlobalAtlas:
 
     def _fuse(self, touched):
         """
-        Checks each touched area's new region against the other areas and
+        Checks each touched area's patched region against the other areas and
         fuses matches into one area. Returns (aliases, fusion patches).
         """
         aliases = {}
