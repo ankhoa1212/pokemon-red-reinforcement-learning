@@ -15,21 +15,26 @@ as before.
 Exact hashes need exact pixels, which emulator output provides. Moved
 sprites, animated tiles and menus only remove votes, so a view still finds
 its place as long as enough of it shows unchanged map. Squares with no
-texture, and squares so common that they vote everywhere (grass, water),
-are skipped.
+texture are skipped. Votes are bounded per search by a budget spent on the
+view's rarest squares first, so squares that are everywhere (grass, water)
+are left out only when rarer ones already use the budget up, and a search
+always uses the best evidence the view has.
 
 The squares that voted for a placement must also cover enough of the view
-(MIN_VOTE_COVERAGE). In a uniform field every terrain square is skipped as
-too common, and the only votes left come from the few squares around the
-player sprite, which point to wherever that sprite was first painted
-rather than to where the view is. Such a view gets no match.
+(MIN_VOTE_COVERAGE). In a uniform field where every terrain square was left
+out, the only votes come from the few squares around the sprites, which
+point to wherever those were first painted rather than to where the view
+is. For the same reason, a match found while squares were left out is
+compared with other places where those squares fit too (see
+AreaSet._decoys), so repeating ground is recognized as ambiguous.
 
 The map's own pixels never change once known (first write wins), so index
 entries are only ever added. Painting just records which region is not yet
 indexed; indexing runs when a search needs it.
 """
 
-from collections import defaultdict
+from array import array
+from collections import Counter
 from collections.abc import Mapping
 
 import cv2
@@ -44,15 +49,22 @@ PATCH = 16
 # block size, so neighbouring indexed squares share whole blocks.
 STRIDE = PATCH // 2
 
-# A hash whose (offsets in the view) x (indexed squares) exceeds this casts
-# too many votes to say anything about where the view is, and is skipped.
-MAX_VOTES_PER_HASH = 64
+# At most this many votes are cast per search, rarest squares of the view
+# first. Bounds the search's cost however large and repetitive the maps are.
+MAX_VOTES = 60_000
 
 # Placements with fewer votes than this are not verified.
 MIN_VOTES = 3
 
-# At most this many placements (the ones with the most votes) are verified.
-CANDIDATES = 8
+# At most this many placements (the ones with the most votes) are verified,
+# and at most this many of them in one area, so that neither look-alike areas
+# nor one repetitive area can crowd out the right placement.
+CANDIDATES = 48
+CANDIDATES_PER_AREA = 6
+
+# How many alternative placements are checked per area matched while common
+# squares were left out of the vote.
+DECOYS = 12
 
 # The squares that voted for a placement must together cover at least this
 # fraction of the view's valid pixels, or the placement is not verified. The
@@ -166,12 +178,61 @@ def _textured(pixels):
     return (low != high)[: h - PATCH + 1, : w - PATCH + 1]
 
 
-def _covered_pixels(offsets, shape):
-    """How many pixels of a view the squares at offsets (x, y) cover together."""
-    covered = np.zeros(shape, dtype=bool)
-    for x, y in offsets:
-        covered[y:y + PATCH, x:x + PATCH] = True
-    return np.count_nonzero(covered)
+# A square's place is packed into one int64 as slot | x | y, so that moving a
+# whole array of places by an offset is one subtraction. Coordinates are
+# biased to stay positive in their 20 bits.
+_COORD_BITS = 20
+_BIAS = 1 << (_COORD_BITS - 1)
+_COORD_MASK = (1 << _COORD_BITS) - 1
+
+
+def _pack(slot, x, y):
+    return (slot << (2 * _COORD_BITS)) + ((x + _BIAS) << _COORD_BITS) + (y + _BIAS)
+
+
+def _unpack(place):
+    place = int(place)
+    return (
+        place >> (2 * _COORD_BITS),
+        ((place >> _COORD_BITS) & _COORD_MASK) - _BIAS,
+        (place & _COORD_MASK) - _BIAS,
+    )
+
+
+def _covered_pixels(offsets):
+    """
+    How many pixels the squares at packed view offsets cover together. The
+    squares must share one alignment to the STRIDE grid, as all votes for one
+    placement do, so they are unions of whole blocks.
+    """
+    right, down = _BLOCK << _COORD_BITS, _BLOCK
+    blocks = np.concatenate([offsets, offsets + right, offsets + down, offsets + right + down])
+    return len(np.unique(blocks)) * _BLOCK * _BLOCK
+
+
+class _ViewSquares:
+    """The usable squares of a view, grouped by hash."""
+
+    def __init__(self, view, valid):
+        self.hashes = []
+        if view.shape[0] < PATCH or view.shape[1] < PATCH:
+            return
+        usable = _textured(view)
+        if valid is not None:
+            usable &= _all_true(valid)
+        ys, xs = np.nonzero(usable)
+        flat = square_hashes(view)[ys, xs]
+        order = np.argsort(flat, kind="stable")
+        unique, starts, counts = np.unique(flat[order], return_index=True, return_counts=True)
+        self.hashes = unique.tolist()
+        self.counts = counts
+        self._starts = starts
+        # View offsets (x, y) packed like places, without slot or bias.
+        self._offsets = (xs[order].astype(np.int64) << _COORD_BITS) + ys[order]
+
+    def offsets(self, i):
+        """Packed view offsets of the squares with the i-th hash."""
+        return self._offsets[self._starts[i]:self._starts[i] + self.counts[i]]
 
 
 class AreaSet(Mapping):
@@ -182,10 +243,17 @@ class AreaSet(Mapping):
 
     def __init__(self):
         self._areas = {}
-        # hash -> set of (area_id, world x, world y) of indexed squares.
+        # hash -> packed places (slot, world x, world y) of indexed squares.
         self._postings = {}
-        # area_id -> {(world x, world y): hash} of its indexed squares.
+        # area_id -> {(world x, world y)} of its indexed squares.
         self._entries = {}
+        # Every stored area gets its own slot number. Removing an area only
+        # retires its slot; its places stay in the postings, ignored, until
+        # they outnumber the live ones and the index is rebuilt.
+        self._slots = {}
+        self._slot_areas = {}
+        self._next_slot = 0
+        self._retired = 0
 
     # -- mapping ----------------------------------------------------------
 
@@ -204,16 +272,16 @@ class AreaSet(Mapping):
         if area_id in self._areas:
             del self[area_id]
         self._areas[area_id] = area
-        self._entries[area_id] = {}
+        self._entries[area_id] = set()
+        self._slots[area_id] = self._next_slot
+        self._slot_areas[self._next_slot] = area_id
+        self._next_slot += 1
         area.mark_unindexed()
 
     def __delitem__(self, area_id):
         del self._areas[area_id]
-        for key, h in self._entries.pop(area_id).items():
-            posting = self._postings[h]
-            posting.discard((area_id, *key))
-            if not posting:
-                del self._postings[h]
+        self._retired += len(self._entries.pop(area_id))
+        del self._slot_areas[self._slots.pop(area_id)]
 
     def pop(self, area_id, default=None):
         area = self._areas.get(area_id)
@@ -241,24 +309,38 @@ class AreaSet(Mapping):
         Returns:
             Passing Match candidates, best first (possibly empty).
         """
-        self._catch_up()
-        votes = self._votes(view, valid)
-        ranked = []
-        for (aid, x, y), offsets in votes.items():
-            if len(offsets) < MIN_VOTES or aid == exclude or (area_id is not None and aid != area_id):
-                continue
-            if near is not None and (abs(x - near[0]) > radius or abs(y - near[1]) > radius):
-                continue
-            ranked.append((-len(offsets), aid, x, y))
-        ranked.sort()
+        squares = _ViewSquares(view, valid)
+        if area_id is not None and near is not None:
+            area = self._areas.get(area_id)
+            if area is None or area_id == exclude:
+                return []
+            postings = self._window_postings(area_id, area, view.shape, near, radius)
+        else:
+            self._catch_up()
+            postings = self._postings
+
+        def allowed(aid, x, y):
+            return (
+                aid is not None
+                and aid != exclude
+                and (area_id is None or aid == area_id)
+                and (near is None or (abs(x - near[0]) <= radius and abs(y - near[1]) <= radius))
+            )
+
+        found = [(i, postings[h]) for i, h in enumerate(squares.hashes) if h in postings]
+        found.sort(key=lambda item: int(squares.counts[item[0]]) * len(item[1]))
+        placements, offsets, skipped = self._cast_votes(squares, found)
         min_covered = MIN_VOTE_COVERAGE * (view.size if valid is None else np.count_nonzero(valid))
         matches = []
-        for _, aid, x, y in ranked[:CANDIDATES]:
-            if _covered_pixels(votes[(aid, x, y)], view.shape) < min_covered:
-                continue
+        for aid, x, y in self._candidates(placements, offsets, min_covered, allowed):
             match = self._areas[aid].verify(view, x, y, valid)
             if match is not None:
                 matches.append(match)
+        if matches and skipped:
+            for aid, x, y in self._decoys(squares, skipped, {m.area_id for m in matches}, allowed):
+                match = self._areas[aid].verify(view, x, y, valid)
+                if match is not None:
+                    matches.append(match)
         matches.sort(key=lambda m: m.mismatch)
         deduped = []
         for m in matches:
@@ -266,35 +348,110 @@ class AreaSet(Mapping):
                 deduped.append(m)
         return deduped
 
-    def _votes(self, view, valid):
-        """Placement (area_id, x, y) -> the view offsets (qx, qy) of the
-        squares that voted for it."""
-        votes = defaultdict(list)
-        if view.shape[0] < PATCH or view.shape[1] < PATCH:
-            return votes
-        hashes = square_hashes(view)
-        usable = _textured(view)
-        if valid is not None:
-            usable &= _all_true(valid)
-        ys, xs = np.nonzero(usable)
-        flat = hashes[ys, xs]
-        order = np.argsort(flat, kind="stable")
-        unique, starts, counts = np.unique(flat[order], return_index=True, return_counts=True)
-        postings = self._postings
-        for h, start, count in zip(unique.tolist(), starts.tolist(), counts.tolist()):
-            posting = postings.get(h)
-            if not posting or count * len(posting) > MAX_VOTES_PER_HASH:
+    @staticmethod
+    def _cast_votes(squares, found):
+        """
+        Every vote of the rarest squares that fit in MAX_VOTES.
+
+        Args:
+            squares: the view's _ViewSquares.
+            found: (hash number in squares, its postings), rarest first.
+
+        Returns:
+            (placements, offsets, skipped): parallel arrays of each vote's
+            packed placement and the packed view offset that cast it, sorted
+            by placement, and the entries of found that did not fit.
+        """
+        placements, offsets = [], []
+        total = 0
+        used = 0
+        for i, posting in found:
+            total += int(squares.counts[i]) * len(posting)
+            if total > MAX_VOTES:
+                break
+            used += 1
+            places = np.array(posting, dtype=np.int64)
+            own = squares.offsets(i)
+            placements.append((places[:, None] - own[None, :]).ravel())
+            offsets.append(np.tile(own, len(places)))
+        if not used:
+            return np.empty(0, np.int64), np.empty(0, np.int64), found
+        placements = np.concatenate(placements)
+        order = np.argsort(placements, kind="stable")
+        return placements[order], np.concatenate(offsets)[order], found[used:]
+
+    def _candidates(self, placements, offsets, min_covered, allowed):
+        """The placements (area_id, x, y) worth verifying, most votes first."""
+        if not len(placements):
+            return
+        starts = np.flatnonzero(np.r_[True, placements[1:] != placements[:-1]])
+        counts = np.diff(np.r_[starts, len(placements)])
+        # Too few squares to reach the coverage even without overlapping.
+        enough = counts >= max(MIN_VOTES, min_covered / (PATCH * PATCH))
+        starts, counts = starts[enough], counts[enough]
+        per_area = Counter()
+        yielded = 0
+        for k in np.argsort(-counts, kind="stable").tolist():
+            slot, x, y = _unpack(placements[starts[k]])
+            aid = self._slot_areas.get(slot)
+            if not allowed(aid, x, y) or per_area[aid] >= CANDIDATES_PER_AREA:
                 continue
-            picked = order[start:start + count]
-            for offset in zip(xs[picked].tolist(), ys[picked].tolist()):
-                qx, qy = offset
-                for aid, wx, wy in posting:
-                    votes[(aid, wx - qx, wy - qy)].append(offset)
-        return votes
+            if _covered_pixels(offsets[starts[k]:starts[k] + counts[k]]) < min_covered:
+                continue
+            yield aid, x, y
+            per_area[aid] += 1
+            yielded += 1
+            if yielded >= CANDIDATES:
+                return
+
+    def _decoys(self, squares, skipped, area_ids, allowed):
+        """
+        Up to DECOYS placements (area_id, x, y) in each of area_ids that line
+        up the view's most frequent left-out square with one of its places.
+
+        On repeating ground the vote never proposes these, although they fit
+        as well as the match that was found. Verifying a spread of them lets
+        best_unambiguous see that the match is a guess.
+        """
+        i, posting = max(skipped, key=lambda item: int(squares.counts[item[0]]))
+        own = squares.offsets(i)
+        places = np.array(posting, dtype=np.int64) - own[len(own) // 2]
+        slots = places >> (2 * _COORD_BITS)
+        for area_id in sorted(area_ids):
+            choices = [_unpack(p)[1:] for p in places[slots == self._slots[area_id]]]
+            choices = [(x, y) for x, y in choices if allowed(area_id, x, y)]
+            step = max(1, len(choices) // DECOYS)
+            for x, y in choices[step // 2::step][:DECOYS]:
+                yield area_id, x, y
+
+    def _window_postings(self, area_id, area, view_shape, near, radius):
+        """Postings of only the squares a view placed within radius of near
+        could cover, hashed on the spot, so that a search around a known
+        position does not depend on what else is indexed."""
+        bx0, by0, bx1, by1 = area.world_bounds()
+        x0 = max(bx0, near[0] - radius) // STRIDE * STRIDE
+        y0 = max(by0, near[1] - radius) // STRIDE * STRIDE
+        x1 = -(-min(bx1, near[0] + radius + view_shape[1]) // STRIDE) * STRIDE
+        y1 = -(-min(by1, near[1] + radius + view_shape[0]) // STRIDE) * STRIDE
+        postings = {}
+        if x1 - x0 < PATCH or y1 - y0 < PATCH:
+            return postings
+        slot = self._slots[area_id]
+        hashes, usable = grid_squares(*area.read(x0, y0, x1, y1))
+        ys, xs = np.nonzero(usable)
+        for iy, ix, h in zip(ys.tolist(), xs.tolist(), hashes[ys, xs].tolist()):
+            postings.setdefault(h, array("q")).append(_pack(slot, x0 + ix * STRIDE, y0 + iy * STRIDE))
+        return postings
 
     # -- indexing ---------------------------------------------------------
 
     def _catch_up(self):
+        if self._retired > sum(map(len, self._entries.values())):
+            self._postings = {}
+            self._retired = 0
+            for area_id, area in self._areas.items():
+                self._entries[area_id] = set()
+                area.mark_unindexed()
         for area_id, area in self._areas.items():
             region = area.take_unindexed()
             if region is not None:
@@ -312,10 +469,11 @@ class AreaSet(Mapping):
         hashes, usable = grid_squares(*area.read(gx0, gy0, gx1, gy1))
         entries = self._entries[area_id]
         postings = self._postings
+        slot = self._slots[area_id]
         ys, xs = np.nonzero(usable)
         for iy, ix, h in zip(ys.tolist(), xs.tolist(), hashes[ys, xs].tolist()):
             key = (gx0 + ix * STRIDE, gy0 + iy * STRIDE)
             if key in entries:
                 continue
-            entries[key] = h
-            postings.setdefault(h, set()).add((area_id, *key))
+            entries.add(key)
+            postings.setdefault(h, array("q")).append(_pack(slot, *key))

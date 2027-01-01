@@ -177,6 +177,92 @@ def test_find_does_not_place_a_uniform_field_by_the_player_sprite():
     assert best_unambiguous(areas.find(view)) is None
 
 
+def _shared_tileset_areas(count):
+    """Areas with different layouts of the same four tiles, like the many
+    caves and routes of one game."""
+    tiles = make_world(height=8, width=32, seed=1).reshape(8, 4, 8).transpose(1, 0, 2)
+    areas = AreaSet()
+    worlds = []
+    for i in range(count):
+        layout = np.random.RandomState(100 + i).randint(0, 4, size=(60, 60))
+        worlds.append(tiles[layout].transpose(0, 2, 1, 3).reshape(480, 480))
+        areas[i] = AreaMap(i)
+        areas[i].paint(0, 0, worlds[i])
+    return areas, worlds
+
+
+def test_find_keeps_working_as_areas_with_a_shared_tileset_accumulate():
+    """Every square of a small tileset is common once there are many areas;
+    the search must use the rarest ones it has rather than skip them all."""
+    areas, worlds = _shared_tileset_areas(20)
+
+    for area_id, x, y in [(0, 37, 50), (7, 160, 8), (19, 300, 301)]:
+        match = best_unambiguous(areas.find(with_sprite(window(worlds[area_id], x, y), 64, 60)))
+
+        assert (match.area_id, match.x, match.y) == (area_id, x, y)
+
+
+def test_find_near_does_not_depend_on_other_areas():
+    areas, worlds = _shared_tileset_areas(20)
+    view = with_sprite(window(worlds[3], 100, 90), 64, 60)
+    alone = _set_of(_mapped(worlds[3], [(0, 0), (160, 0), (0, 144), (160, 144)], area_id=3))
+
+    crowded = areas.find(view, area_id=3, near=(96, 96), radius=160)
+
+    assert crowded and crowded == alone.find(view, area_id=3, near=(96, 96), radius=160)
+
+
+@pytest.mark.parametrize("others", [8, 40])
+def test_look_alike_areas_do_not_crowd_out_the_right_one(others):
+    """Rooms sharing a background outvote the partly explored right one."""
+    background = make_world(height=144, width=160, seed=3)
+
+    def room(seed):
+        pixels = background.copy()
+        pixels[40:88, 48:112] = make_world(height=48, width=64, seed=seed)
+        return pixels
+
+    areas = AreaSet()
+    for i in range(others):
+        areas[i] = AreaMap(i)
+        areas[i].paint(0, 0, room(50 + i))
+    areas[others] = AreaMap(others)
+    areas[others].paint(0, 0, room(999)[:, :100])
+
+    match = best_unambiguous(areas.find(room(999)))
+
+    assert (match.area_id, match.x, match.y) == (others, 0, 0)
+
+
+@pytest.mark.parametrize("field_side", [480, 1600])
+def test_find_does_not_place_a_uniform_field_by_two_sprites(field_side):
+    """Two sprites cover enough of the view to be voted for, but the field
+    fits as well elsewhere."""
+    field = make_field(field_side, field_side)
+
+    def with_sprites(frame):
+        return with_sprite(with_sprite(frame, 64, 60), 100, 30)
+
+    area = AreaMap(0)
+    area.paint(0, 0, with_sprites(window(field, 0, 0)))
+    area.paint(0, 0, field)
+
+    assert best_unambiguous(_set_of(area).find(with_sprites(window(field, 320, 160)))) is None
+
+
+def test_replacing_areas_over_and_over_does_not_grow_the_index(world):
+    areas = _set_of(_mapped(world, [(0, 0)]))
+    view = window(world, 0, 0)
+    areas.find(view)
+    indexed = sum(map(len, areas._postings.values()))
+
+    for i in range(1, 20):
+        areas[i] = areas.pop(i - 1).shifted(8, 0, area_id=i)
+        assert [(m.area_id, m.x, m.y) for m in areas.find(view)] == [(i, 8 * i, 0)]
+
+    assert sum(map(len, areas._postings.values())) <= 3 * indexed
+
+
 # --- Volatile pixels --------------------------------------------------------
 
 def _animation_phase(world, seed):
@@ -240,7 +326,7 @@ def test_verification_work_does_not_grow_with_the_number_of_areas(monkeypatch):
 
     assert (match.area_id, match.x, match.y) == (41, 32, 48)
     assert unseen == []
-    assert len(calls) <= 2 * area_set.CANDIDATES
+    assert len(calls) <= 5
 
 
 def test_find_on_a_large_map_stays_well_under_an_emulator_step():
