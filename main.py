@@ -42,7 +42,8 @@ ATLAS_IMAGE_INTERVAL = 10
 
 # Reward for revealing one full screen of new map territory, on top of the
 # visit-count reward (at most 1 per step, for a never-seen state). At 1.0,
-# a screenful of new map is worth as much as one never-seen state. This is a
+# a screenful of new map is worth as much as one never-seen state. Both decay
+# as the screen is revisited (see PokemonRedEnv.calculate_fitness). This is a
 # starting point, not a tuned value: compare env_stats/territory_reward_episode
 # with env_stats/fitness in TensorBoard to adjust it. 0 disables it.
 TERRITORY_REWARD_WEIGHT = 1.0

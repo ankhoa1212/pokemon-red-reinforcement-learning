@@ -247,6 +247,23 @@ def test_known_territory_earns_no_reward_in_a_later_episode(tmp_path):
     assert infos[-1]["territory_reward_episode"] == 0
 
 
+def test_territory_reward_decays_when_the_mapper_reports_old_ground_as_new(tmp_path):
+    env = build_env(tmp_path, territory_reward_weight=2.0)
+    # Terrain repeating every 96px matches at several positions, so the
+    # mapper cannot place it and maps it as a new area in every episode.
+    world = np.tile(make_world(width=96, seed=5), (1, 6))
+    frames, _ = walk(world, (0, 0), [(16, 0)] * 5)
+
+    episodes = [_walk_env(env, frames)[0][-1] for _ in range(4)]
+
+    px = [e["territory_px_episode"] for e in episodes]
+    assert px[0] > 0 and px == [px[0]] * 4  # the mapper really is fooled
+    first = episodes[0]["territory_reward_episode"]
+    assert [e["territory_reward_episode"] for e in episodes] == pytest.approx(
+        [first / sqrt(n) for n in (1, 2, 3, 4)]
+    )
+
+
 def test_territory_synced_from_another_worker_earns_no_reward(tmp_path):
     scout = build_env(tmp_path / "a", territory_reward_weight=2.0)
     follower = build_env(tmp_path / "b", territory_reward_weight=2.0)
