@@ -42,7 +42,7 @@ def latest_model_path():
         raise FileNotFoundError(
             f"No model found in {CHECKPOINT_DIR} or {MODEL_DIR}; train one first."
         )
-    return max(candidates, key=os.path.getctime)
+    return max(candidates, key=os.path.getmtime)
 
 def test(episode_length: int, run_mode=RunMode.MANUAL, debug=False,
          record_video=False, episodes: Optional[int] = None):

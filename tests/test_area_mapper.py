@@ -7,6 +7,7 @@ from area_mapping.mapper import AreaMapper
 from synthetic_world import (
     battle_frame,
     load_bedroom_frames,
+    make_field,
     make_world,
     walk,
     window,
@@ -156,6 +157,25 @@ def test_still_camera_with_moving_npc_keeps_the_segment(town, monkeypatch):
 
     assert mapper.current_area_id == -1
     assert calls == []
+
+
+def test_resuming_in_a_uniform_field_never_misplaces_the_land_beyond_it():
+    """A battle interrupts a walk through a uniform field. The view after it
+    fits the field anywhere, so the mapper must not rejoin its area at the
+    wrong place and paint the land beyond the field there."""
+    world = make_world(height=144, width=1120, seed=51)
+    world[:, :640] = make_field(144, 640)
+    frames, _ = walk(world, (0, 0), [(4, 0)] * 240)
+    frames = [with_sprite(f, 64, 60) for f in frames]
+    mapper = AreaMapper()
+
+    _feed(mapper, frames[:61])
+    assert mapper.areas[-1].known_pixels == 144 * (240 + 160)
+    _feed(mapper, [battle_frame(slide=96)] + frames[60:])
+
+    assert mapper.current_area_id == -2
+    assert mapper.areas[-1].known_pixels == 144 * (240 + 160)
+    assert mapper.areas[-2].known_pixels == 144 * (1120 - 240)
 
 
 # --- Edge cases -----------------------------------------------------------

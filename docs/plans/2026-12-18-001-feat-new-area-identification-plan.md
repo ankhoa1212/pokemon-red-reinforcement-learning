@@ -39,7 +39,7 @@ Success criteria (origin): RAM-scored E2E run with zero false splits and zero fa
 - **HUD bands are learned as edge-touching full rows or columns that stay unchanged across shift frames.** A row or column becomes static after it is unchanged in at least 98% of at least 50 confident shifts. Shift measurement and painting then use the remaining inner rectangle (R4). Bootstrapping uses whole-screen measurement until the band is learned; synthetic tests cover a HUD present from frame one.
 - **A new segment is promoted to an area only after its net camera displacement reaches 10% of the screen in either axis.** Walking accumulates displacement, while battle screen-shake oscillates around zero, so no game-specific battle detection is needed (R9, AE3). Frames of an unpromoted segment go to a scratch canvas and are discarded on break.
 - **Maps are uint8 canvases with a separate known mask, grown by padding, first-write-wins.** Game palettes can use any value, so no sentinel value is reserved. First-write-wins satisfies R2 and makes territory counting exact (new pixels are mask flips).
-- **Relocalization checks the current area near the last position first, then runs a coarse-to-fine masked search over all areas.** The coarse pass runs masked SSD on 4x-downsampled maps; the top candidates are verified at full resolution by mismatch fraction at most 15% (proto2's validated threshold) with at least 50% overlap. This bounds cost as the overworld map grows (R7, R18).
+- **Relocalization checks the current area near the last position first, then searches all areas.** Candidate positions are verified at full resolution by mismatch fraction at most 15% (proto2's validated threshold) with at least 50% overlap (R7, R18). The coarse-to-fine search first planned here cost time in proportion to the number of areas and was replaced by a shared hash index; see `area_mapping/area_set.py`.
 - **Workers send dirty-rectangle patches, not whole maps.** Each sync, a worker returns patches (area id, offset, pixels, mask) for regions painted since the last sync. The main process merges them into the global atlas and returns every worker's patches plus an id remap, so data volume scales with new territory, not atlas size (R10).
 - **The global atlas assigns ids and owns fusion.** A worker-local area seen for the first time is located against global areas by its patch; a match maps it with an offset, otherwise it gets a new global id. After applying patches, each touched global area's new patch region is located against other global areas; a match fuses them and records an alias (old id to new id plus offset) (R11, AE4).
 - **Workers adopt global ids on push-back and re-base their current area and position through the alias table.** The territory signal then counts only pixels new to both the worker's local maps and its latest global copy (R12).
@@ -135,10 +135,8 @@ sequenceDiagram
 **Approach:**
 - `AreaMap` holds uint8 pixels, a bool known mask, an origin offset, and a dirty rectangle since the last patch pop.
 - Painting pads as needed, fills only unknown pixels, and returns the count of newly known pixels.
-- Locate: masked SSD via correlation identities (as in the prototype) on 4x-downsampled pixel and mask arrays, top candidates verified at full resolution by mismatch fraction and overlap.
+- Locate: superseded by `area_mapping/area_set.py` (see Key Technical Decisions); its scenarios below are now covered by `tests/test_area_set.py`.
 - Patch extraction and application use the dirty rectangle in area coordinates.
-
-**Patterns to follow:** Prototype `Atlas.locate` in the scratch experiment; keep it as a pure method over arrays.
 
 **Test scenarios:**
 - Happy path: painting two overlapping frames counts only the non-overlapping pixels as new.

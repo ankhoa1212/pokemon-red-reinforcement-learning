@@ -26,6 +26,11 @@ def make_world(height=480, width=640, seed=0, tileset_size=48):
     return tiles[layout].transpose(0, 2, 1, 3).reshape(height, width)
 
 
+def make_field(height, width, seed=50):
+    """A uniform field (grass, water): one 16 x 16 pattern repeated throughout."""
+    return np.tile(make_world(height=16, width=16, seed=seed), (height // 16, width // 16))
+
+
 def window(world, x, y, shape=SCREEN_SHAPE):
     """The screen-sized view whose top-left corner is world (x, y)."""
     h, w = shape

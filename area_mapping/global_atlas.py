@@ -13,7 +13,7 @@ subprocesses (SubprocVecEnv pickles everything) or in-process
 
 from dataclasses import dataclass, field
 
-
+from area_mapping.area_set import AreaSet
 from area_mapping.atlas import AreaMap, Patch, best_unambiguous
 
 
@@ -56,7 +56,7 @@ MIN_PROBE_SIDE = 0.5
 def _probe_windows(patch, size):
     """
     Windows tiled across a patch, most-known first, as (pixels, known,
-    x_offset, y_offset) tuples. Used as locate templates to find where a
+    x_offset, y_offset) tuples. Used as search views to find where a
     region overlaps another area. Windows are screen-sized, or as large as
     the patch along an axis where it is smaller than the screen: workers
     paint only the screen minus any learned HUD bands.
@@ -81,7 +81,7 @@ def _probe_windows(patch, size):
 class GlobalAtlas:
     def __init__(self, frame_shape):
         self.frame_shape = tuple(frame_shape)
-        self.areas = {}
+        self.areas = AreaSet()
         self._next_id = 0
         # Global ids absorbed by fusions -> (surviving id, dx, dy).
         self._aliases = {}
@@ -162,7 +162,7 @@ class GlobalAtlas:
     def _map_local(self, patch, new_ids):
         """Global id and offset for a worker-local area seen for the first time."""
         for pixels, known, wx, wy in _probe_windows(patch, self.frame_shape):
-            match = self._locate(pixels, exclude=None)
+            match = self._locate(pixels, known, exclude=None)
             if match is not None:
                 return match.area_id, match.x - (patch.x + wx), match.y - (patch.y + wy)
         global_id = self._next_id
@@ -170,13 +170,8 @@ class GlobalAtlas:
         new_ids.add(global_id)
         return global_id, 0, 0
 
-    def _locate(self, pixels, exclude):
-        matches = []
-        for area_id, area in self.areas.items():
-            if area_id != exclude:
-                matches.extend(area.locate(pixels))
-        matches.sort(key=lambda m: m.mismatch)
-        return best_unambiguous(matches)
+    def _locate(self, pixels, known, exclude):
+        return best_unambiguous(self.areas.find(pixels, valid=known, exclude=exclude))
 
     def _touch(self, touched, patch):
         x0, y0 = patch.x, patch.y
@@ -189,7 +184,7 @@ class GlobalAtlas:
 
     def _fuse(self, touched):
         """
-        Checks each touched area's new region against the other areas and
+        Checks each touched area's patched region against the other areas and
         fuses matches into one area. Returns (aliases, fusion patches).
         """
         aliases = {}
@@ -200,8 +195,8 @@ class GlobalAtlas:
             if area is None or live_id != area_id:
                 continue
             match = None
-            for pixels, _, wx, wy in _probe_windows(area.crop_patch(x0, y0, x1, y1), self.frame_shape):
-                match = self._locate(pixels, exclude=area_id)
+            for pixels, known, wx, wy in _probe_windows(area.crop_patch(x0, y0, x1, y1), self.frame_shape):
+                match = self._locate(pixels, known, exclude=area_id)
                 if match is not None:
                     break
             if match is None:

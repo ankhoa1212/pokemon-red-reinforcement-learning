@@ -48,7 +48,7 @@ It prints false splits, merges, and per-step mapping cost, and saves the atlas a
 - [x] Register Gymnasium environment to be able to use ```gym.make()``` ([here](https://gymnasium.farama.org/introduction/create_custom_env/#registering-and-making-the-environment))
 - [x] Add map stitching of current area (each worker pastes frames at measured camera shifts into undistorted per-area maps; every sync merges all workers into one per-run atlas, logged to TensorBoard and saved to `env_data/<run_id>/atlas/`; observational only, no reward/termination/observation impact)
 - [x] Add identification of new areas (pixel-only and game-agnostic for 2D scrolling games: each step reports newly revealed territory as `new_territory_px` in `info`, and TensorBoard tracks `areas_total`, `areas_new`, and `territory_px_total`)
-  - [x] Test template matching method (sprite-tolerant template matching recognizes revisited areas after doors and fades; scored against the ROM's own map ids with `tools/evaluate_area_mapping.py`)
+  - [x] Test template matching method (sprite-tolerant matching recognizes revisited areas after doors and fades: a hash index of map squares proposes placements and a pixel check confirms them, so lookups stay fast however many areas are known; scored against the ROM's own map ids with `tools/evaluate_area_mapping.py`)
 - [ ] Adjust reward based on exploring map with map stitching and new area identification
   - [x] Reward newly revealed map territory on top of the visit-count reward (`TERRITORY_REWARD_WEIGHT` in `main.py`, per full screen revealed)
   - [ ] Tune the weight in a real training run (compare `territory_reward_episode` with `fitness` in TensorBoard)

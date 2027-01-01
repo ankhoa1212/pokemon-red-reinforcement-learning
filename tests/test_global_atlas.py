@@ -117,6 +117,48 @@ def test_reapplying_a_known_patch_adds_no_pixels(route):
     assert stats.areas_total == 1
 
 
+def test_three_areas_bridged_by_one_patch_end_up_as_one():
+    """One patch can connect more areas than a single sync fuses; walking the
+    connected stretch again, with nothing new to reveal, finishes the job."""
+    world = make_world(height=144, width=1280, seed=45)
+    atlas = GlobalAtlas(SCREEN_SHAPE)
+    updates, stats = atlas.merge(
+        [[_patch(world, -1, 0, 320)], [_patch(world, -1, 480, 800)], [_patch(world, -1, 960, 1280)]]
+    )
+    assert stats.areas_total == 3
+    left_id = updates[0].renames[-1][0]
+
+    atlas.merge([[_patch(world, left_id, 160, 1120, at=(160, 0))]])
+    _, stats = atlas.merge([[_patch(world, left_id, 480, 1120, at=(480, 0))]])
+
+    assert stats.areas_total == 1
+    assert stats.known_pixels == 144 * 1280
+
+
+def test_fusion_that_failed_completes_when_the_patches_are_resent(route, monkeypatch):
+    """Workers re-send their patches after a failed merge. By then the atlas
+    already holds the pixels, but the areas they connect must still fuse."""
+    atlas = GlobalAtlas(SCREEN_SHAPE)
+    updates, stats = atlas.merge([[_patch(route, -1, 0, 320)], [_patch(route, -1, 640, 960)]])
+    assert stats.areas_total == 2
+    left_id = updates[0].renames[-1][0]
+    bridge = _patch(route, left_id, 320, 800, at=(320, 0))
+
+    def failing_find(*args, **kwargs):
+        raise RuntimeError("search failed")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(atlas.areas, "find", failing_find)
+        with pytest.raises(RuntimeError, match="search failed"):
+            atlas.merge([[bridge]])
+
+    _, stats = atlas.merge([[bridge]])
+
+    assert stats.areas_total == 1
+    assert stats.areas_fused == 1
+    assert stats.known_pixels == 144 * 960
+
+
 def test_different_places_with_the_same_tileset_never_fuse():
     atlas = GlobalAtlas(SCREEN_SHAPE)
     a = make_world(seed=43, tileset_size=4)
