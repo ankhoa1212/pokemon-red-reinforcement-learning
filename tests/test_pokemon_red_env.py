@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import image_checker
+from area_mapping.global_atlas import GlobalAtlas
 from conftest import SCREEN_HEIGHT, SCREEN_WIDTH, default_env_settings, make_frame
 from image_checker import hash_screen_state
 from pokemon_red_env import PokemonRedEnv
@@ -218,22 +219,80 @@ def test_reset_zeroes_episode_territory_but_keeps_the_maps(tmp_path):
     assert infos[-1]["territory_px_episode"] == 0
 
 
-def test_area_mapping_failure_never_changes_reward(tmp_path):
+def test_territory_reward_adds_a_share_of_the_weight_per_screen_revealed(tmp_path):
+    frames, _ = walk(make_world(seed=5), (0, 0), [(16, 0)] * 3)
+    counts_only = build_env(tmp_path / "a")
+    weighted = build_env(tmp_path / "b", territory_reward_weight=2.0)
+
+    _, count_rewards = _walk_env(counts_only, frames)
+    infos, rewards = _walk_env(weighted, frames)
+
+    # The first shift reveals the 160px-wide start screen plus 16px.
+    territory = [2.0 * 176 / 160, 2.0 * 16 / 160, 2.0 * 16 / 160]
+    assert rewards == pytest.approx([c + t for c, t in zip(count_rewards, territory)])
+    assert [i["reward"] for i in infos] == rewards
+    assert infos[-1]["territory_reward_episode"] == pytest.approx(sum(territory))
+    assert infos[-1]["fitness"] == pytest.approx(sum(rewards))
+
+
+def test_known_territory_earns_no_reward_in_a_later_episode(tmp_path):
+    env = build_env(tmp_path, territory_reward_weight=2.0)
+    frames, _ = walk(make_world(seed=5), (0, 0), [(16, 0)] * 3)
+    _walk_env(env, frames)
+
+    infos, rewards = _walk_env(env, frames)
+
+    # Only the visit-count reward is left: second visit to each screen.
+    assert rewards == pytest.approx([1 / sqrt(2)] * 3)
+    assert infos[-1]["territory_reward_episode"] == 0
+
+
+def test_territory_reward_decays_when_the_mapper_reports_old_ground_as_new(tmp_path):
+    env = build_env(tmp_path, territory_reward_weight=2.0)
+    # Terrain repeating every 96px matches at several positions, so the
+    # mapper cannot place it and maps it as a new area in every episode.
+    world = np.tile(make_world(width=96, seed=5), (1, 6))
+    frames, _ = walk(world, (0, 0), [(16, 0)] * 5)
+
+    episodes = [_walk_env(env, frames)[0][-1] for _ in range(4)]
+
+    px = [e["territory_px_episode"] for e in episodes]
+    assert px[0] > 0 and px == [px[0]] * 4  # the mapper really is fooled
+    first = episodes[0]["territory_reward_episode"]
+    assert [e["territory_reward_episode"] for e in episodes] == pytest.approx(
+        [first / sqrt(n) for n in (1, 2, 3, 4)]
+    )
+
+
+def test_territory_synced_from_another_worker_earns_no_reward(tmp_path):
+    scout = build_env(tmp_path / "a", territory_reward_weight=2.0)
+    follower = build_env(tmp_path / "b", territory_reward_weight=2.0)
+    frames, _ = walk(make_world(seed=5), (0, 0), [(16, 0)] * 3)
+    _walk_env(scout, frames)
+    updates, _ = GlobalAtlas((SCREEN_HEIGHT, SCREEN_WIDTH)).merge(
+        [scout.pending_atlas_patches(), follower.pending_atlas_patches()]
+    )
+    follower.apply_atlas_update(updates[1])
+
+    infos, _ = _walk_env(follower, frames)
+
+    assert infos[-1]["territory_reward_episode"] == 0
+
+
+def test_area_mapping_failure_leaves_only_the_visit_count_reward(tmp_path):
     frames, _ = walk(make_world(seed=6), (0, 0), [(16, 0)] * 4)
-    (tmp_path / "a").mkdir()
-    (tmp_path / "b").mkdir()
-    healthy = build_env(tmp_path / "a")
-    broken = build_env(tmp_path / "b")
+    counts_only = build_env(tmp_path / "a")
+    broken = build_env(tmp_path / "b", territory_reward_weight=2.0)
 
     def boom(frame):
         raise RuntimeError("mapping failure")
 
     broken.area_mapper._observe = boom
 
-    _, healthy_rewards = _walk_env(healthy, frames)
+    _, count_rewards = _walk_env(counts_only, frames)
     broken_infos, broken_rewards = _walk_env(broken, frames)
 
-    assert healthy_rewards == broken_rewards
+    assert broken_rewards == count_rewards
     assert all(i["new_territory_px"] == 0 for i in broken_infos)
 
 

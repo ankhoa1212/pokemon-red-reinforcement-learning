@@ -1,4 +1,4 @@
-from main import VIDEO_DIR, create_env
+from main import TERRITORY_REWARD_WEIGHT, VIDEO_DIR, create_env
 from image_checker import DOWNSAMPLE_SIZE, QUANTIZATION_LEVELS
 import os
 import glob
@@ -66,6 +66,7 @@ def test(episode_length: int, run_mode=RunMode.MANUAL, debug=False,
         # override here to compare configs across runs without editing code.
         "hash_downsample_size": DOWNSAMPLE_SIZE,
         "hash_quantization_levels": QUANTIZATION_LEVELS,
+        "territory_reward_weight": TERRITORY_REWARD_WEIGHT,
     }
     if run_mode == RunMode.MANUAL:
         from pyboy import PyBoy
