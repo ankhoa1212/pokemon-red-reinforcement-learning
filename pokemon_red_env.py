@@ -81,14 +81,15 @@ class PokemonRedEnv(Env):
         # pop_visit_count_delta() each time this worker's delta is pulled.
         self._visit_count_delta = Counter()
         # Pixel-only area mapping (see area_mapping/). Lives for the whole
-        # run, across episode resets, so territory is never re-earned by
-        # simply starting a new episode. Never affects termination or
-        # observations; it affects reward only through the weight below.
+        # run, across episode resets, so territory it recognizes is not
+        # reported as new again in a later episode. Never affects termination
+        # or observations; it affects reward only through the weight below.
         self.area_mapper = AreaMapper()
         self._territory_px_episode = 0
         # Reward for revealing one full screen of new map territory, added
         # to the visit-count reward (whose maximum is 1 per step). Smaller
-        # reveals earn a proportional share. 0 disables it.
+        # reveals earn a proportional share, and it decays with the screen's
+        # visit count (see calculate_fitness). 0 disables it.
         self.territory_reward_weight = settings.get("territory_reward_weight", 0.0)
         self._territory_reward_episode = 0.0
         self.info = []
@@ -136,9 +137,7 @@ class PokemonRedEnv(Env):
         observation=self._get_obs()
         new_territory_px = self.area_mapper.observe(observation["screen"])
         self._territory_px_episode += new_territory_px
-        territory_reward = self.territory_reward(new_territory_px)
-        self._territory_reward_episode += territory_reward
-        reward=self.calculate_fitness(territory_reward)
+        reward=self.calculate_fitness(new_territory_px)
         self.steps += 1
         if self.debug:
             print(f"Step: {self.steps}/{self.max_steps}, Fitness: {self._fitness}, Reward: {reward}, Id: {self.id}")
@@ -194,8 +193,8 @@ class PokemonRedEnv(Env):
 
     def territory_reward(self, new_territory_px):
         """
-        Reward for new_territory_px newly revealed map pixels:
-        territory_reward_weight per full screen of them.
+        Reward for new_territory_px newly revealed map pixels, before the
+        visit-count decay: territory_reward_weight per full screen of them.
 
         Measured in screens, not pixels, so the weight means the same for
         any screen size and compares directly with the visit-count reward.
@@ -203,10 +202,16 @@ class PokemonRedEnv(Env):
         rows, cols = self.output_shape
         return self.territory_reward_weight * new_territory_px / (rows * cols)
 
-    def calculate_fitness(self, territory_reward=0.0):
+    def calculate_fitness(self, new_territory_px=0):
         """
         Counts a visit to the current screen and returns the step's reward:
-        1/sqrt(visit count) plus territory_reward.
+        (1 + territory reward) / sqrt(visit count).
+
+        Territory reward decays with the visit count because the mapper can
+        report the same ground as new again: where it cannot place a screen
+        unambiguously (repeating terrain), it maps that ground as another
+        area every time. Undecayed, re-walking it would pay in full forever.
+        New ground normally shows never-seen screens, so it pays in full.
         """
         self._previous_fitness=self._fitness
         screen = self._get_obs()["screen"]
@@ -216,7 +221,10 @@ class PokemonRedEnv(Env):
         self.visit_counts[state_hash] += 1
         self._visit_count_delta[state_hash] += 1
         visit_count = self.visit_counts[state_hash]
-        reward = 1 / sqrt(visit_count) + territory_reward
+        visit_reward = 1 / sqrt(visit_count)
+        territory_reward = visit_reward * self.territory_reward(new_territory_px)
+        self._territory_reward_episode += territory_reward
+        reward = visit_reward + territory_reward
 
         if visit_count == 1:
             img = Image.fromarray(screen)
